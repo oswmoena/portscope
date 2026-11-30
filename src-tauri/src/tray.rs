@@ -5,6 +5,7 @@
 //! through the `ports-updated` event.
 
 use crate::actions;
+use crate::updater;
 use crate::ports::{self, Kind, PortEntry};
 use serde::Serialize;
 use std::sync::Mutex;
@@ -41,7 +42,7 @@ struct LogLine {
     cls: &'static str,
 }
 
-fn log(app: &AppHandle, tag: &str, message: impl Into<String>, cls: &'static str) {
+pub fn log(app: &AppHandle, tag: &str, message: impl Into<String>, cls: &'static str) {
     let _ = app.emit(EVENT_LOG, LogLine { tag: tag.into(), message: message.into(), cls });
 }
 
@@ -49,8 +50,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     app.manage(Snapshot::default());
 
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(Image::from_bytes(include_bytes!("../icons/tray-template.png"))?)
-        .icon_as_template(true)
+        .icon_templated(Image::from_bytes(include_bytes!("../icons/tray-template.png"))?)
         .tooltip("PortScope")
         .menu(&build_menu(app, &[])?)
         .show_menu_on_left_click(true)
@@ -86,6 +86,13 @@ pub fn publish(app: &AppHandle, entries: Vec<PortEntry>) {
     *state.entries.lock().unwrap() = entries.clone();
     let _ = app.emit(EVENT_PORTS, &entries);
 
+    rebuild_menu(app);
+}
+
+/// Rebuilds the tray menu from the latest snapshot (ports or a pending update changed).
+pub fn rebuild_menu(app: &AppHandle) {
+    let Some(state) = app.try_state::<Snapshot>() else { return };
+    let entries = state.entries.lock().unwrap().clone();
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(tray) = handle.tray_by_id(TRAY_ID) else { return };
@@ -130,8 +137,11 @@ fn build_menu(app: &AppHandle, entries: &[PortEntry]) -> tauri::Result<Menu<Wry>
     for e in apps {
         menu = menu.item(&app_submenu(app, e)?);
     }
-    menu.separator()
-        .item(&MenuItemBuilder::with_id("show", "Abrir PortScope").build(app)?)
+    menu = menu.separator();
+    if let Some(version) = updater::pending_version(app) {
+        menu = menu.item(&MenuItemBuilder::with_id("update", format!("Actualizar a v{version}…")).build(app)?);
+    }
+    menu.item(&MenuItemBuilder::with_id("show", "Abrir PortScope").build(app)?)
         .item(&MenuItemBuilder::with_id("quit", "Salir de PortScope").build(app)?)
         .build()
 }
@@ -206,6 +216,14 @@ fn on_menu(app: &AppHandle, id: &str) {
                 };
                 if let Err(err) = result {
                     log(&app, &e.app_name, err, "err");
+                }
+            });
+        }
+        "update" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = updater::install(app.clone()).await {
+                    log(&app, "portscope", err, "err");
                 }
             });
         }

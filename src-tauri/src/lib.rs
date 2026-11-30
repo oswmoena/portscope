@@ -1,6 +1,7 @@
 mod actions;
 mod ports;
 mod tray;
+mod updater;
 
 use ports::PortEntry;
 use tauri::{AppHandle, WindowEvent};
@@ -53,11 +54,23 @@ fn open_in_editor(path: String) -> Result<(), String> {
     actions::open_in_editor(&path)
 }
 
+#[tauri::command]
+fn pending_update(app: AppHandle) -> Option<String> {
+    updater::pending_version(&app)
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    updater::install(app).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             tray::setup(app.handle())?;
+            updater::setup(app.handle());
             Ok(())
         })
         // Closing the window keeps PortScope alive in the menu bar / tray.
@@ -74,7 +87,9 @@ pub fn run() {
             stop_container,
             open_url,
             reveal_folder,
-            open_in_editor
+            open_in_editor,
+            pending_update,
+            install_update
         ])
         .build(tauri::generate_context!())
         .expect("error while building PortScope")
