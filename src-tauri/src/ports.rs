@@ -64,6 +64,8 @@ struct ProcInfo {
     name: Option<String>,
     command: String,
     cwd: Option<String>,
+    /// Executable path when the platform reports it directly (Windows).
+    exe: Option<PathBuf>,
 }
 
 // GUI apps launched from Finder get a minimal PATH, so prefer absolute paths.
@@ -148,6 +150,7 @@ fn scan_processes(pids: &[u32]) -> HashMap<u32, ProcInfo> {
                 name: None, // lsof already gave us the process name
                 command: commands.remove(pid).unwrap_or_default(),
                 cwd: cwds.remove(pid),
+                exe: None, // derived from the command line in list_ports
             };
             (*pid, info)
         })
@@ -215,7 +218,8 @@ fn scan_processes(pids: &[u32]) -> HashMap<u32, ProcInfo> {
         true,
         ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::Always)
-            .with_cwd(UpdateKind::Always),
+            .with_cwd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
     );
     pids.iter()
         .filter_map(|pid| {
@@ -230,6 +234,7 @@ fn scan_processes(pids: &[u32]) -> HashMap<u32, ProcInfo> {
                 name: Some(p.name().to_string_lossy().into_owned()),
                 command,
                 cwd: p.cwd().map(|c| c.display().to_string()).filter(|c| !c.is_empty()),
+                exe: p.exe().map(Path::to_path_buf),
             };
             Some((*pid, info))
         })
@@ -404,6 +409,41 @@ fn find_project_root(start: &Path, home: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// The user's own folders: inside $HOME (but not $HOME itself) or on an
+/// external/secondary disk under /Volumes on macOS.
+fn in_user_space(path: &Path, home: Option<&Path>) -> bool {
+    let in_home = home.is_some_and(|h| path.starts_with(h) && path != h);
+    let on_volume = path.starts_with("/Volumes") && path.components().count() > 3;
+    in_home || on_volume
+}
+
+/// Executable path from a `ps` command line, when argv[0] is absolute.
+/// Paths may contain spaces, so try each prefix that ends before a space.
+fn exe_from_command(command: &str) -> Option<PathBuf> {
+    if !command.starts_with('/') {
+        return None;
+    }
+    let ends = command
+        .match_indices(' ')
+        .map(|(i, _)| i)
+        .chain(std::iter::once(command.len()));
+    ends.map(|i| Path::new(&command[..i]))
+        .find(|p| p.is_file())
+        .map(Path::to_path_buf)
+}
+
+/// Name for a user binary with no project around it: its folder name tells
+/// copies apart (cloud_sql_proxy_prod vs cloud_sql_proxy_eudr), unless the
+/// folder is a generic one like `bin`.
+fn binary_name(exe: &Path, process: &str) -> String {
+    const GENERIC: &[&str] = &["bin", "sbin", "build", "dist", "out", "release", "debug", "target"];
+    exe.parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !GENERIC.contains(&n.to_lowercase().as_str()))
+        .unwrap_or_else(|| process.to_string())
+}
+
 fn read_json(path: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
@@ -475,6 +515,9 @@ const COMMAND_HINTS: &[(&str, &str)] = &[
     ("php -s", "PHP"),
     ("hugo", "Hugo"),
     ("jekyll", "Jekyll"),
+    // Before "postgres": their command lines often name a Postgres instance.
+    ("cloud_sql_proxy", "Cloud SQL Proxy"),
+    ("cloud-sql-proxy", "Cloud SQL Proxy"),
     ("postgres", "PostgreSQL"),
     ("mysqld", "MySQL"),
     ("mariadbd", "MariaDB"),
@@ -591,9 +634,17 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
         let info = procs.remove(&l.pid).unwrap_or_default();
         let cwd = info.cwd;
         let command = info.command;
+        let home = home.as_deref();
+        // A binary that lives in the user's own folders (e.g. a downloaded
+        // cloud_sql_proxy) is the user's tool even when started from elsewhere.
+        let exe = info
+            .exe
+            .or_else(|| exe_from_command(&command))
+            .filter(|e| in_user_space(e, home));
         let root = cwd
             .as_deref()
-            .and_then(|c| find_project_root(Path::new(c), home.as_deref()));
+            .and_then(|c| find_project_root(Path::new(c), home))
+            .or_else(|| exe.as_deref().and_then(|e| find_project_root(e.parent()?, home)));
 
         let cmd_hint = hint_from_command(&command);
         let framework = cmd_hint
@@ -601,26 +652,22 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
             .or_else(|| hint_from_runtime(&l.process))
             .map(String::from);
 
-        let in_home = match (&cwd, &home) {
-            (Some(c), Some(h)) => Path::new(c).starts_with(h) && Path::new(c) != h.as_path(),
-            _ => false,
-        };
-        let kind = if root.is_some() || cmd_hint.is_some() || in_home {
+        let cwd_is_user = cwd.as_deref().is_some_and(|c| in_user_space(Path::new(c), home));
+        let kind = if root.is_some() || cmd_hint.is_some() || cwd_is_user || exe.is_some() {
             Kind::Dev
         } else {
             Kind::System
         };
 
-        let app_name = match &root {
-            Some(r) => project_name(r),
-            None => {
-                let bare = l.process.strip_suffix(".exe").unwrap_or(&l.process);
-                KNOWN_PROCESSES
-                    .iter()
-                    .find(|(p, _)| *p == bare)
-                    .map(|(_, n)| n.to_string())
-                    .unwrap_or_else(|| bare.to_string())
-            }
+        let bare = l.process.strip_suffix(".exe").unwrap_or(&l.process);
+        let app_name = match (&root, &exe) {
+            (Some(r), _) => project_name(r),
+            (None, Some(e)) => binary_name(e, bare),
+            (None, None) => KNOWN_PROCESSES
+                .iter()
+                .find(|(p, _)| *p == bare)
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_else(|| bare.to_string()),
         };
 
         entries.push(PortEntry {
@@ -720,7 +767,45 @@ mod tests {
         assert_eq!(hint_from_command("node /x/node_modules/.bin/vite"), Some("Vite"));
         assert_eq!(hint_from_command("python manage.py runserver 8000"), Some("Django"));
         assert_eq!(hint_from_command("/usr/bin/some-daemon"), None);
+        assert_eq!(
+            hint_from_command("/x/cloud_sql_proxy -instances=p:r:postgres-instance=tcp:5436"),
+            Some("Cloud SQL Proxy")
+        );
         assert_eq!(hint_from_runtime("node"), Some("Node.js"));
         assert_eq!(hint_from_runtime("Python3.12"), Some("Python"));
     }
+
+    #[test]
+    fn user_space_includes_home_and_external_volumes() {
+        let home = Some(Path::new("/Users/me"));
+        assert!(in_user_space(Path::new("/Users/me/tools/proxy"), home));
+        assert!(!in_user_space(Path::new("/Users/me"), home));
+        assert!(in_user_space(Path::new("/Volumes/DevSSD/Projects/x"), home));
+        assert!(!in_user_space(Path::new("/Volumes/DevSSD"), home));
+        assert!(!in_user_space(Path::new("/usr/libexec/rapportd"), home));
+        assert!(!in_user_space(Path::new("/System/Library/x"), home));
+    }
+
+    // `ps` command lines only exist on macOS/Linux; Windows gets the exe from sysinfo.
+    #[cfg(not(windows))]
+    #[test]
+    fn finds_executable_in_command_with_spaces() {
+        let dir = std::env::temp_dir().join(format!("portscope test {}", std::process::id()));
+        let sub = dir.join("cloud_sql_proxy_prod");
+        fs::create_dir_all(&sub).unwrap();
+        let bin = sub.join("cloud_sql_proxy");
+        fs::write(&bin, "").unwrap();
+        let cmd = format!("{} -instances=a:b:c=tcp:5435 -credential_file=x.json", bin.display());
+        assert_eq!(exe_from_command(&cmd), Some(bin.clone()));
+        assert_eq!(binary_name(&bin, "cloud_sql_proxy"), "cloud_sql_proxy_prod");
+        assert_eq!(exe_from_command("node server.js"), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn generic_folders_fall_back_to_process_name() {
+        assert_eq!(binary_name(Path::new("/Users/me/bin/caddy"), "caddy"), "caddy");
+        assert_eq!(binary_name(Path::new("/Users/me/go/target/release/api"), "api"), "api");
+    }
 }
+
