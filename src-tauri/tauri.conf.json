@@ -44,7 +44,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "PEGAR_AQUI_LA_CLAVE_PUBLICA",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdBQ0Q2OUZCNDkyOEUwMTYKUldRVzRDaEorMm5OZW4zQ2NDWmVCK2ZSR1VTMnlaTlpsSCt0MzU2ZUYxV2k5UDFkN3JRYWk0U0EK",
       "endpoints": [
         "https://github.com/oswmoena/portscope/releases/latest/download/latest.json"
       ],
