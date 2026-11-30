@@ -1,6 +1,6 @@
 [package]
 name = "portscope"
-version = "0.2.0"
+version = "0.3.0"
 description = "See which app is using which port"
 edition = "2021"
 
