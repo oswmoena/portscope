@@ -786,6 +786,8 @@ mod tests {
         assert!(!in_user_space(Path::new("/System/Library/x"), home));
     }
 
+    // `ps` command lines only exist on macOS/Linux; Windows gets the exe from sysinfo.
+    #[cfg(not(windows))]
     #[test]
     fn finds_executable_in_command_with_spaces() {
         let dir = std::env::temp_dir().join(format!("portscope test {}", std::process::id()));
