@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 
 type Kind = "dev" | "docker" | "system";
 
@@ -289,6 +290,7 @@ updateBtn.addEventListener("click", async () => {
 });
 listen<string>("update-available", (ev) => showUpdate(ev.payload));
 invoke<string | null>("pending_update").then(showUpdate);
+getVersion().then((v) => ($<HTMLSpanElement>("#version").textContent = `v${v}`));
 
 window.addEventListener("focus", () => refresh());
 refresh(true);

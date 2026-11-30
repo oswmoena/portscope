@@ -678,7 +678,11 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
             ports: l.ports.into_iter().collect(),
             exposed: l.exposed,
             cwd,
-            project_root: root.map(|r| r.display().to_string()),
+            // A user binary outside any project: its own folder is the useful one
+            // (cloud_sql_proxy_prod), not the folder the script was started from.
+            project_root: root
+                .or_else(|| exe.as_deref().and_then(Path::parent).map(Path::to_path_buf))
+                .map(|r| r.display().to_string()),
             app_name,
             framework,
             kind,
