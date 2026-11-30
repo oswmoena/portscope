@@ -28,6 +28,7 @@ const logEl = $<HTMLOListElement>("#log");
 const freeForm = $<HTMLFormElement>("#free-port");
 const freeStart = $<HTMLInputElement>("#free-start");
 const freeResult = $<HTMLOutputElement>("#free-result");
+const updateBtn = $<HTMLButtonElement>("#update");
 
 let entries: PortEntry[] = [];
 let lastSnapshot = "";
@@ -270,5 +271,24 @@ listen<PortEntry[]>("ports-updated", (ev) => apply(ev.payload));
 listen<{ tag: string; message: string; cls: string }>("portscope-log", (ev) =>
   log(ev.payload.tag, ev.payload.message, ev.payload.cls),
 );
+// Updates: the backend checks GitHub Releases and keeps the newest version pending.
+function showUpdate(version: string | null) {
+  updateBtn.hidden = !version;
+  if (version) updateBtn.textContent = `Actualizar a v${version}`;
+}
+updateBtn.addEventListener("click", async () => {
+  updateBtn.disabled = true;
+  updateBtn.textContent = "Actualizando…";
+  try {
+    await invoke("install_update"); // restarts the app when it succeeds
+  } catch (err) {
+    log("portscope", String(err), "err");
+    updateBtn.disabled = false;
+    showUpdate(await invoke<string | null>("pending_update"));
+  }
+});
+listen<string>("update-available", (ev) => showUpdate(ev.payload));
+invoke<string | null>("pending_update").then(showUpdate);
+
 window.addEventListener("focus", () => refresh());
 refresh(true);

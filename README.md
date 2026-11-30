@@ -17,6 +17,10 @@ Los instaladores no están firmados con un certificado de desarrollador:
 - **macOS:** la primera vez, clic derecho en la app → *Abrir* (o *Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente*).
 - **Windows:** si aparece SmartScreen, *Más información → Ejecutar de todas formas*.
 
+## Actualizaciones
+
+Desde la v0.3.0, PortScope revisa si hay una versión nueva al abrirse y cada 6 horas. Cuando la hay, aparece **Actualizar a vX** en la ventana y en el menú de la barra: un clic la descarga, la instala y reinicia la app. Si tienes la v0.1.0 o la v0.2.0, instala la v0.3.0 a mano una vez.
+
 ## Desarrollo
 
 Requisitos: Node 18+, Rust (rustup), Xcode Command Line Tools.
@@ -24,9 +28,18 @@ Requisitos: Node 18+, Rust (rustup), Xcode Command Line Tools.
 ```bash
 npm install
 npm run tauri dev      # app en modo desarrollo
-npm run tauri build    # genera .app / .dmg en src-tauri/target/release/bundle
+npm run tauri build    # genera .app / .dmg en src-tauri/target/release/bundle (ver nota abajo)
 cd src-tauri && cargo test   # tests de los parsers
 ```
+
+`tauri build` firma los paquetes de actualización y necesita la clave privada del updater:
+
+```bash
+export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/portscope.key)"
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="…"
+```
+
+Sin la clave, compila sin esos paquetes: `npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":false}}'`.
 
 ## Cómo funciona
 
@@ -45,4 +58,6 @@ El backend vive en `src-tauri/src/ports.rs` (escaneo y detección) y `actions.rs
 git tag v0.1.1 && git push origin v0.1.1
 ```
 
-GitHub Actions compila los instaladores de macOS y Windows y los publica en Releases.
+Antes, sube la versión en `package.json`, `src-tauri/Cargo.toml` y `src-tauri/tauri.conf.json`. GitHub Actions compila los instaladores de macOS y Windows, los firma para el updater y los publica en Releases junto con `latest.json`.
+
+La clave del updater vive en los secrets `TAURI_SIGNING_PRIVATE_KEY` y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, y su clave pública en `plugins.updater.pubkey` de `tauri.conf.json`. **Respáldala:** si se pierde, las copias instaladas ya no pueden actualizarse solas.
