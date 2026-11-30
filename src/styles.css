@@ -86,6 +86,8 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; }
 }
 .free-result.error { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
 
+[hidden] { display: none !important; }
+
 /* ---------- Buttons ---------- */
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
@@ -101,6 +103,11 @@ h1 { margin: 0; font-size: 16px; font-weight: 650; }
 .btn.danger { color: var(--danger); }
 .btn.danger.confirm { background: var(--danger); border-color: var(--danger); color: #fff; }
 .btn.small { padding: 4px 8px; font-size: 12px; }
+.btn.update {
+  border-color: var(--dev); color: var(--dev); font-weight: 600;
+  background: color-mix(in srgb, var(--dev) 12%, var(--panel));
+}
+.btn.update:hover { background: color-mix(in srgb, var(--dev) 20%, var(--panel)); }
 .spin svg { animation: spin .7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
