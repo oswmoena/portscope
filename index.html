@@ -64,5 +64,17 @@
       </div>
       <ol id="log"></ol>
     </section>
+
+    <dialog id="name-dialog" class="name-dialog">
+      <form method="dialog">
+        <label id="name-title" for="name-input"></label>
+        <input id="name-input" maxlength="80" autocomplete="off" spellcheck="false" />
+        <p id="name-hint" class="muted"></p>
+        <div class="dialog-actions">
+          <button id="name-cancel" type="button" class="btn">Cancelar</button>
+          <button value="ok" class="btn primary">Guardar</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

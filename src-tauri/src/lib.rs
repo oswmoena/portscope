@@ -1,8 +1,10 @@
 mod actions;
+mod labels;
 mod ports;
 mod tray;
 mod updater;
 
+use labels::Group;
 use ports::PortEntry;
 use tauri::{AppHandle, WindowEvent};
 
@@ -19,9 +21,80 @@ where
 
 #[tauri::command]
 async fn list_ports(app: AppHandle) -> Result<Vec<PortEntry>, String> {
-    let entries = blocking(ports::list_ports).await?;
+    let mut entries = blocking(ports::list_ports).await?;
+    labels::apply(&app, &mut entries);
     tray::publish(&app, entries.clone());
     Ok(entries)
+}
+
+// --- Custom names and groups (labels.rs) -----------------------------------
+
+/// Saves a label change and refreshes the window and the menu bar with it.
+fn relabel<F>(app: &AppHandle, f: F) -> Result<Vec<Group>, String>
+where
+    F: FnOnce(&mut labels::Labels) -> Result<(), String>,
+{
+    let groups = labels::update(app, f)?;
+    tray::republish(app);
+    Ok(groups)
+}
+
+#[tauri::command]
+fn get_groups(app: AppHandle) -> Vec<Group> {
+    labels::current(&app).groups
+}
+
+#[tauri::command]
+fn rename_app(app: AppHandle, key: String, name: String) -> Result<Vec<Group>, String> {
+    relabel(&app, |l| {
+        l.rename_app(&key, &name);
+        Ok(())
+    })
+}
+
+/// Creates a group and, when `key` is given, moves that app into it.
+#[tauri::command]
+fn create_group(app: AppHandle, name: String, key: Option<String>) -> Result<Vec<Group>, String> {
+    relabel(&app, |l| {
+        let id = l.create_group(&name)?;
+        match key {
+            Some(k) => l.assign(&k, Some(&id)),
+            None => Ok(()),
+        }
+    })
+}
+
+#[tauri::command]
+fn rename_group(app: AppHandle, id: String, name: String) -> Result<Vec<Group>, String> {
+    relabel(&app, |l| l.rename_group(&id, &name))
+}
+
+#[tauri::command]
+fn delete_group(app: AppHandle, id: String) -> Result<Vec<Group>, String> {
+    relabel(&app, |l| {
+        l.delete_group(&id);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn assign_group(app: AppHandle, key: String, group_id: Option<String>) -> Result<Vec<Group>, String> {
+    relabel(&app, |l| l.assign(&key, group_id.as_deref()))
+}
+
+#[tauri::command]
+fn set_group_collapsed(app: AppHandle, id: String, collapsed: bool) -> Result<Vec<Group>, String> {
+    // Only the window shows this; no need to rebuild the menu bar.
+    labels::update(&app, |l| l.set_collapsed(&id, collapsed))
+}
+
+#[tauri::command]
+async fn stop_group(app: AppHandle, id: String) -> Result<(), String> {
+    blocking(move || {
+        tray::stop_group(&app, &id);
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -69,6 +142,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            labels::setup(app.handle()); // before the tray, which shows the labels
             tray::setup(app.handle())?;
             updater::setup(app.handle());
             Ok(())
@@ -89,7 +163,15 @@ pub fn run() {
             reveal_folder,
             open_in_editor,
             pending_update,
-            install_update
+            install_update,
+            get_groups,
+            rename_app,
+            create_group,
+            rename_group,
+            delete_group,
+            assign_group,
+            set_group_collapsed,
+            stop_group
         ])
         .build(tauri::generate_context!())
         .expect("error while building PortScope")
