@@ -8,6 +8,7 @@ Panel de escritorio (Tauri 2 + Rust) para ver **qué app está usando cada puert
 - Acciones por fila: abrir en el navegador, abrir carpeta, abrir en VS Code, detener (`SIGTERM` / `docker stop`).
 - Log de actividad: qué app abrió o liberó qué puerto, en tiempo real.
 - **Nombres y grupos propios:** desde el menú `⋯` de cada fila renombras una app (por ejemplo, `nestjjs-clean-architecture-example` → *BXB bff*) o la mueves a un grupo. Los grupos se pliegan, tienen *Detener grupo* y aparecen como submenús en la barra. Todo se recuerda por carpeta de proyecto, aunque la app se reinicie o cambie de puerto.
+- **Mapa:** la vista *Mapa* muestra tus apps como cajas que ordenas como en una pizarra, con los grupos como marcos. Conectas una app con otra arrastrando desde su borde derecho, y PortScope **detecta solo** las conexiones que ve entre tus apps (por ejemplo, el BFF llamando a un microservicio o a un Cloud SQL Proxy) y te las sugiere con línea punteada para que las confirmes o descartes. Las apps detenidas quedan en gris en su lugar.
 - **Barra de menú (macOS) / bandeja (Windows):** ve tus apps y sus puertos sin abrir la ventana; cerrar la ventana deja PortScope corriendo ahí.
 
 ## Descargar
@@ -50,8 +51,9 @@ Sin la clave, compila sin esos paquetes: `npm run tauri build -- --config '{"bun
 | Carpeta del proceso | `lsof -d cwd` | crate `sysinfo` |
 | Comando completo | `ps -o command=` | crate `sysinfo` |
 | Contenedores | `docker ps` | `docker ps` |
+| Conexiones entre apps (mapa) | `lsof -iTCP -sTCP:ESTABLISHED` | `netstat -ano` |
 
-El backend vive en `src-tauri/src/ports.rs` (escaneo y detección) y `actions.rs` (acciones).
+El backend vive en `src-tauri/src/ports.rs` (escaneo y detección), `actions.rs` (acciones), `labels.rs` (nombres y grupos) y `map.rs` (mapa). Nombres, grupos y mapa se guardan en `labels.json` y `map.json`, en la carpeta de configuración de la app. La vista de mapa (`src/map/`) usa React Flow y se carga solo al abrirla.
 
 ## Publicar una versión
 

@@ -34,6 +34,10 @@
     </header>
 
     <div class="filters">
+      <div class="view-switch" role="tablist" aria-label="Vista">
+        <button id="view-list" role="tab" aria-selected="true" class="active" data-view="list">Lista</button>
+        <button id="view-map" role="tab" aria-selected="false" data-view="map">Mapa</button>
+      </div>
       <input id="search" type="search" placeholder="Filtrar por nombre, puerto, framework o carpeta…" autocomplete="off" />
       <label class="toggle">
         <input id="show-system" type="checkbox" />
@@ -56,6 +60,8 @@
       </table>
       <div id="empty" class="empty" hidden></div>
     </main>
+
+    <main id="map-view" class="map-wrap" hidden></main>
 
     <section class="log">
       <div class="log-head">

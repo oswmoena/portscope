@@ -2,25 +2,29 @@
 //! human-friendly name for each one (project name, framework, Docker container).
 //!
 //! Sources (macOS / Linux):
-//!   - `lsof -iTCP -sTCP:LISTEN`  → pid, process name, ports
-//!   - `lsof -d cwd`              → working directory of each pid
-//!   - `ps -o command=`           → full command line
+//!   - `lsof -iTCP -sTCP:LISTEN`      → pid, process name, ports
+//!   - `lsof -iTCP -sTCP:ESTABLISHED` → which app talks to which (map view)
+//!   - `lsof -d cwd`                  → working directory of each pid
+//!   - `ps -o command=`               → full command line
+//!
 //! Sources (Windows):
-//!   - `netstat -ano`             → pid, ports
+//!   - `netstat -ano`             → pid, ports, connections
 //!   - `sysinfo` crate            → process name, command line, working directory
+//!
 //! All platforms:
 //!   - `docker ps`                → published container ports
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    #[default]
     Dev,
     Docker,
     System,
@@ -64,6 +68,13 @@ struct Container {
     name: String,
     image: String,
     ports: BTreeSet<u16>,
+}
+
+/// An open TCP connection from a local process to a port on this machine.
+#[derive(Debug, PartialEq)]
+struct LocalConn {
+    pid: u32,
+    port: u16,
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +186,29 @@ fn scan_listeners() -> Result<Vec<Listener>, String> {
         .output()
         .map_err(|e| format!("No se pudo ejecutar netstat: {e}"))?;
     Ok(parse_netstat(&String::from_utf8_lossy(&out.stdout)))
+}
+
+#[cfg(windows)]
+fn scan_local_conns(_pids: &[u32]) -> Vec<LocalConn> {
+    run("netstat", &["-ano"]).map(|raw| parse_netstat_conns(&raw)).unwrap_or_default()
+}
+
+/// Connections to this machine from `netstat -ano`: a foreign address on
+/// loopback with a real port (listeners have port 0). Locale-independent.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_netstat_conns(raw: &str) -> Vec<LocalConn> {
+    raw.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 5 || !cols[0].eq_ignore_ascii_case("TCP") {
+                return None;
+            }
+            let (host, port) = cols[2].rsplit_once(':')?;
+            let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+            let pid: u32 = cols[cols.len() - 1].parse().ok().filter(|p| *p != 0)?;
+            is_loopback(host).then_some(LocalConn { pid, port })
+        })
+        .collect()
 }
 
 /// Parses `netstat -ano`. The "LISTENING" column is localized ("ESCUCHANDO" on
@@ -320,6 +354,41 @@ fn parse_lsof_cwd(raw: &str) -> HashMap<u32, String> {
         }
     }
     map
+}
+
+#[cfg(not(windows))]
+fn scan_local_conns(pids: &[u32]) -> Vec<LocalConn> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let bin = find_bin(LSOF_BINS, "lsof");
+    let pids = join_pids(pids);
+    run(bin, &["-nP", "-a", "-p", &pids, "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"])
+        .map(|raw| parse_lsof_conns(&raw))
+        .unwrap_or_default()
+}
+
+/// `n127.0.0.1:52345->127.0.0.1:3002` → a connection to local port 3002.
+#[cfg_attr(windows, allow(dead_code))]
+fn parse_lsof_conns(raw: &str) -> Vec<LocalConn> {
+    let mut conns = Vec::new();
+    let mut current: Option<u32> = None;
+    for line in raw.lines() {
+        match field(line) {
+            (Some('p'), v) => current = v.parse().ok(),
+            (Some('n'), v) => {
+                let remote = v.split_once("->").map(|(_, r)| r);
+                let parsed = remote.and_then(|r| r.rsplit_once(':'));
+                if let (Some(pid), Some((host, port))) = (current, parsed) {
+                    if let (true, Ok(port)) = (is_loopback(host), port.parse()) {
+                        conns.push(LocalConn { pid, port });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    conns
 }
 
 #[cfg(not(windows))]
@@ -709,6 +778,32 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
     Ok(entries)
 }
 
+/// Who talks to whom right now, from open connections between local
+/// processes: `(source key, target key)` pairs, deduplicated.
+pub fn local_links(entries: &[PortEntry]) -> Vec<(String, String)> {
+    let pids: Vec<u32> = entries
+        .iter()
+        .filter(|e| e.kind == Kind::Dev && e.pid > 0)
+        .map(|e| e.pid)
+        .collect();
+    links_from(entries, &scan_local_conns(&pids))
+}
+
+fn links_from(entries: &[PortEntry], conns: &[LocalConn]) -> Vec<(String, String)> {
+    let mut links = BTreeSet::new();
+    for c in conns {
+        // Docker's backend holds container ports, so it is never the caller.
+        let src = entries.iter().find(|e| e.pid == c.pid && e.kind != Kind::Docker);
+        let dst = entries.iter().find(|e| e.ports.contains(&c.port));
+        if let (Some(src), Some(dst)) = (src, dst) {
+            if src.key != dst.key {
+                links.insert((src.key.clone(), dst.key.clone()));
+            }
+        }
+    }
+    links.into_iter().collect()
+}
+
 /// Identity for labels: the folder for dev processes, the name for system ones.
 fn entry_key(project_root: Option<&str>, cwd: Option<&str>, kind: Kind, process: &str) -> String {
     let folder = project_root.or(cwd.filter(|_| kind != Kind::System));
@@ -829,6 +924,66 @@ mod tests {
         assert_eq!(binary_name(&bin, "cloud_sql_proxy"), "cloud_sql_proxy_prod");
         assert_eq!(exe_from_command("node server.js"), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_local_connections() {
+        let raw = "p10\nf20\nn127.0.0.1:52345->127.0.0.1:3002\nf21\nn[::1]:50000->[::1]:5435\n\
+                   f22\nn10.0.0.5:51000->140.82.112.3:443\np11\nf9\nn127.0.0.1:3002->127.0.0.1:52345\n";
+        assert_eq!(
+            parse_lsof_conns(raw),
+            vec![
+                LocalConn { pid: 10, port: 3002 },
+                LocalConn { pid: 10, port: 5435 },
+                LocalConn { pid: 11, port: 52345 },
+            ]
+        );
+        let net = "  TCP    127.0.0.1:52345   127.0.0.1:3002   ESTABLECIDA   4242\r\n\
+                   \x20 TCP    0.0.0.0:3002      0.0.0.0:0        ESCUCHANDO    77\r\n\
+                   \x20 TCP    10.0.0.5:51000    140.82.112.3:443 ESTABLISHED   4242\r\n";
+        assert_eq!(parse_netstat_conns(net), vec![LocalConn { pid: 4242, port: 3002 }]);
+    }
+
+    #[test]
+    fn links_join_callers_to_listeners() {
+        let e = |pid: u32, key: &str, ports: Vec<u16>, kind: Kind| PortEntry {
+            id: format!("pid:{pid}"),
+            key: key.into(),
+            pid,
+            process: "node".into(),
+            command: String::new(),
+            ports,
+            exposed: false,
+            cwd: None,
+            project_root: None,
+            app_name: key.into(),
+            custom_name: None,
+            group_id: None,
+            framework: None,
+            kind,
+        };
+        let entries = vec![
+            e(10, "dir:/bff", vec![3001], Kind::Dev),
+            e(20, "dir:/users", vec![3002], Kind::Dev),
+            e(30, "dir:/proxy", vec![5435], Kind::Dev),
+            e(99, "docker:db", vec![5432], Kind::Docker),
+        ];
+        let conns = [
+            LocalConn { pid: 10, port: 3002 },
+            LocalConn { pid: 10, port: 3002 }, // pooled: counted once
+            LocalConn { pid: 20, port: 5435 },
+            LocalConn { pid: 20, port: 5432 },
+            LocalConn { pid: 20, port: 52345 }, // server side of bff's call: no listener
+            LocalConn { pid: 10, port: 3001 },  // to itself
+        ];
+        assert_eq!(
+            links_from(&entries, &conns),
+            vec![
+                ("dir:/bff".to_string(), "dir:/users".to_string()),
+                ("dir:/users".to_string(), "dir:/proxy".to_string()),
+                ("dir:/users".to_string(), "docker:db".to_string()),
+            ]
+        );
     }
 
     #[test]

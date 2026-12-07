@@ -4,10 +4,10 @@
 //! container), so they survive restarts, new PIDs and port changes. Saved as
 //! JSON in the app's config folder, which updates don't touch.
 
+use crate::persist;
 use crate::ports::PortEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -125,30 +125,9 @@ pub struct Store {
 }
 
 pub fn setup(app: &AppHandle) {
-    let path = app.path().app_config_dir().ok().map(|d| d.join(FILE_NAME));
-    let labels = path.as_deref().map(load).unwrap_or_default();
+    let path = persist::path(app, FILE_NAME);
+    let labels = path.as_deref().map(persist::load).unwrap_or_default();
     app.manage(Store { path, labels: Mutex::new(labels) });
-}
-
-fn load(path: &std::path::Path) -> Labels {
-    let Ok(text) = fs::read_to_string(path) else { return Labels::default() };
-    serde_json::from_str(&text).unwrap_or_else(|err| {
-        // Keep the unreadable file instead of overwriting it on the next save.
-        eprintln!("labels.json is invalid ({err}); keeping a copy as labels.json.bak");
-        let _ = fs::rename(path, path.with_extension("json.bak"));
-        Labels::default()
-    })
-}
-
-fn save(path: &std::path::Path, labels: &Labels) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(labels).map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    // Write then rename, so a crash never leaves a half-written file.
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("No se pudo guardar: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("No se pudo guardar: {e}"))
 }
 
 /// Current labels (a copy).
@@ -174,7 +153,7 @@ where
     let mut next = labels.clone();
     f(&mut next)?;
     if let Some(path) = &store.path {
-        save(path, &next)?;
+        persist::save(path, &next)?;
     }
     *labels = next;
     Ok(labels.groups.clone())
@@ -184,6 +163,7 @@ where
 mod tests {
     use super::*;
     use crate::ports::Kind;
+    use std::fs;
 
     fn entry(key: &str) -> PortEntry {
         PortEntry {
@@ -250,13 +230,13 @@ mod tests {
         let mut l = Labels::default();
         let id = l.create_group("BXB").unwrap();
         l.assign("docker:db", Some(&id)).unwrap();
-        save(&path, &l).unwrap();
-        let back = load(&path);
+        persist::save(&path, &l).unwrap();
+        let back: Labels = persist::load(&path);
         assert_eq!(back.groups, l.groups);
         assert_eq!(back.members["docker:db"], id);
 
         fs::write(&path, "{ not json").unwrap();
-        assert!(load(&path).groups.is_empty());
+        assert!(persist::load::<Labels>(&path).groups.is_empty());
         assert!(path.with_extension("json.bak").exists());
         fs::remove_dir_all(&dir).unwrap();
     }

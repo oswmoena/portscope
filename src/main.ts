@@ -2,32 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { Menu } from "@tauri-apps/api/menu";
-
-type Kind = "dev" | "docker" | "system";
-
-interface PortEntry {
-  id: string;
-  /** Stable identity for names and groups (folder, container or process). */
-  key: string;
-  pid: number;
-  process: string;
-  command: string;
-  ports: number[];
-  exposed: boolean;
-  cwd: string | null;
-  projectRoot: string | null;
-  appName: string;
-  customName: string | null;
-  groupId: string | null;
-  framework: string | null;
-  kind: Kind;
-}
-
-interface Group {
-  id: string;
-  name: string;
-  collapsed: boolean;
-}
+import { displayName, type Group, type PortEntry } from "./types";
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)!;
 const rowsEl = $<HTMLTableSectionElement>("#rows");
@@ -41,6 +16,8 @@ const freeForm = $<HTMLFormElement>("#free-port");
 const freeStart = $<HTMLInputElement>("#free-start");
 const freeResult = $<HTMLOutputElement>("#free-result");
 const updateBtn = $<HTMLButtonElement>("#update");
+const tableWrap = $<HTMLElement>(".table-wrap");
+const mapEl = $<HTMLElement>("#map-view");
 const nameDialog = $<HTMLDialogElement>("#name-dialog");
 const nameTitle = $<HTMLLabelElement>("#name-title");
 const nameInput = $<HTMLInputElement>("#name-input");
@@ -65,8 +42,6 @@ const esc = (s: string) =>
 const tildify = (p: string) => p.replace(/^\/Users\/[^/]+/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+/i, "~");
 
 const fmtPorts = (ports: number[]) => ports.map((p) => `:${p}`).join(", ");
-
-const displayName = (e: PortEntry) => e.customName ?? e.appName;
 
 /** Ports for a group header: the first few, then "+N". */
 function fmtPortsShort(ports: number[], max = 6): string {
@@ -220,6 +195,7 @@ function groupHtml(g: Group, members: PortEntry[], open: boolean): string {
 }
 
 function render() {
+  renderMap();
   const list = visibleEntries();
   const filtering = searchEl.value.trim() !== "";
   const html: string[] = [];
@@ -470,6 +446,54 @@ listen<PortEntry[]>("ports-updated", (ev) => apply(ev.payload));
 listen<{ tag: string; message: string; cls: string }>("portscope-log", (ev) =>
   log(ev.payload.tag, ev.payload.message, ev.payload.cls),
 );
+// ---------------------------------------------------------------------------
+// Map view (loaded on demand)
+// ---------------------------------------------------------------------------
+
+type View = "list" | "map";
+let mapApi: { render(props: import("./map/MapView").MapProps): void } | null = null;
+let view: View = "list";
+
+function renderMap() {
+  if (view === "map" && mapApi) mapApi.render({ entries, groups, log });
+}
+
+async function setView(next: View) {
+  view = next;
+  try {
+    localStorage.setItem("portscope:view", next);
+  } catch {
+    /* storage may be unavailable; the choice just won't be remembered */
+  }
+  document.querySelectorAll<HTMLButtonElement>(".view-switch button").forEach((b) => {
+    const on = b.dataset.view === next;
+    b.classList.toggle("active", on);
+    b.setAttribute("aria-selected", String(on));
+  });
+  document.body.classList.toggle("map-mode", next === "map");
+  tableWrap.hidden = next === "map";
+  mapEl.hidden = next !== "map";
+  if (next === "map" && !mapApi) {
+    try {
+      const { mountMap } = await import("./map/index.tsx");
+      mapApi = mountMap(mapEl);
+    } catch (err) {
+      log("mapa", `no se pudo cargar: ${err}`, "err");
+      return;
+    }
+  }
+  renderMap();
+}
+
+document.querySelectorAll<HTMLButtonElement>(".view-switch button").forEach((b) =>
+  b.addEventListener("click", () => setView(b.dataset.view as View)),
+);
+try {
+  if (localStorage.getItem("portscope:view") === "map") setView("map");
+} catch {
+  /* ignore */
+}
+
 // Updates: the backend checks GitHub Releases and keeps the newest version pending.
 function showUpdate(version: string | null) {
   updateBtn.hidden = !version;
