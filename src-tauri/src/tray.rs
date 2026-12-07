@@ -6,6 +6,7 @@
 
 use crate::actions;
 use crate::labels;
+use crate::map;
 use crate::updater;
 use crate::ports::{self, Kind, PortEntry};
 use serde::Serialize;
@@ -68,7 +69,13 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
 
 pub fn refresh(app: &AppHandle) {
     match ports::list_ports() {
-        Ok(entries) => publish(app, entries),
+        Ok(mut entries) => {
+            labels::apply(app, &mut entries);
+            // Connections only from the background scan: it is the one that
+            // runs steadily, so the map keeps learning while the window is closed.
+            map::observe(app, &entries, &ports::local_links(&entries));
+            publish(app, entries);
+        }
         Err(err) => log(app, "error", err, "err"),
     }
 }

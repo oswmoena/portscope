@@ -1,10 +1,13 @@
 mod actions;
 mod labels;
+mod map;
+mod persist;
 mod ports;
 mod tray;
 mod updater;
 
 use labels::Group;
+use map::{MapState, NodePos};
 use ports::PortEntry;
 use tauri::{AppHandle, WindowEvent};
 
@@ -137,12 +140,57 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     updater::install(app).await
 }
 
+// --- Map view (map.rs) -------------------------------------------------------
+
+#[tauri::command]
+fn get_map(app: AppHandle) -> MapState {
+    map::current(&app)
+}
+
+#[tauri::command]
+fn move_map_nodes(app: AppHandle, moves: Vec<NodePos>) -> Result<MapState, String> {
+    map::update(&app, |m| {
+        m.move_nodes(&moves);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn connect_apps(app: AppHandle, source: String, target: String) -> Result<MapState, String> {
+    map::update(&app, |m| m.connect(&source, &target))
+}
+
+#[tauri::command]
+fn confirm_map_edge(app: AppHandle, id: String) -> Result<MapState, String> {
+    map::update(&app, |m| {
+        m.confirm_edge(&id);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn remove_map_edge(app: AppHandle, id: String) -> Result<MapState, String> {
+    map::update(&app, |m| {
+        m.remove_edge(&id);
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn forget_map_node(app: AppHandle, key: String) -> Result<MapState, String> {
+    map::update(&app, |m| {
+        m.forget_node(&key);
+        Ok(())
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             labels::setup(app.handle()); // before the tray, which shows the labels
+            map::setup(app.handle());
             tray::setup(app.handle())?;
             updater::setup(app.handle());
             Ok(())
@@ -171,7 +219,13 @@ pub fn run() {
             delete_group,
             assign_group,
             set_group_collapsed,
-            stop_group
+            stop_group,
+            get_map,
+            move_map_nodes,
+            connect_apps,
+            confirm_map_edge,
+            remove_map_edge,
+            forget_map_node
         ])
         .build(tauri::generate_context!())
         .expect("error while building PortScope")

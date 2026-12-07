@@ -1,0 +1,390 @@
+// Map view: running apps as boxes you arrange like a whiteboard, with the
+// connections between them. Positions, connections and stopped apps live in
+// the backend (map.rs); this component draws them and sends the changes back.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { Menu } from "@tauri-apps/api/menu";
+import {
+  Background,
+  BackgroundVariant,
+  Controls,
+  Handle,
+  MarkerType,
+  MiniMap,
+  Panel,
+  Position,
+  ReactFlow,
+  applyNodeChanges,
+  useReactFlow,
+  type Connection,
+  type Edge,
+  type Node,
+  type NodeChange,
+  type NodeProps,
+} from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
+import { displayName, type Group, type Kind, type PortEntry } from "../types";
+
+export interface MapProps {
+  entries: PortEntry[];
+  groups: Group[];
+  log: (tag: string, message: string, cls?: string) => void;
+}
+
+// Mirrors map.rs
+interface SavedNode {
+  x: number | null;
+  y: number | null;
+  name: string;
+  ports: number[];
+  framework: string | null;
+  kind: Kind;
+  groupId: string | null;
+}
+interface SavedEdge {
+  id: string;
+  source: string;
+  target: string;
+  auto: boolean;
+  confirmed: boolean;
+}
+interface MapState {
+  nodes: Record<string, SavedNode>;
+  edges: SavedEdge[];
+  dismissed: string[];
+}
+
+type AppData = {
+  name: string;
+  ports: number[];
+  framework: string | null;
+  kind: Kind;
+  online: boolean;
+  groupId: string | null;
+  /** The running process, when there is one. */
+  entry: PortEntry | null;
+};
+type AppNode = Node<AppData, "app">;
+type FrameNode = Node<{ name: string }, "frame">;
+
+const NODE_W = 230;
+const NODE_H = 96;
+const GAP_X = 70;
+const GAP_Y = 70;
+const PER_ROW = 4;
+const FRAME_PAD = 22;
+const FRAME_LABEL = 26;
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+
+function AppNodeView({ data }: NodeProps<AppNode>) {
+  return (
+    <div className={`map-node ${data.online ? "" : "offline"}`}>
+      <Handle type="target" position={Position.Left} />
+      <div className="mn-head">
+        <span className={`dot ${data.online ? data.kind : "system"}`} />
+        <span className="mn-name" title={data.entry && data.entry.customName ? `Detectado: ${data.entry.appName}` : data.name}>
+          {data.name}
+        </span>
+      </div>
+      <div className="mn-meta">{data.online ? (data.framework ?? "") : "detenida"}</div>
+      <div className="ports">
+        {data.ports.map((p) => (
+          <button
+            key={p}
+            className="port nodrag"
+            disabled={!data.online}
+            title={data.online ? `Abrir http://localhost:${p}` : undefined}
+            onClick={() => invoke("open_url", { port: p })}
+          >
+            {p}
+          </button>
+        ))}
+      </div>
+      <Handle type="source" position={Position.Right} />
+    </div>
+  );
+}
+
+function FrameView({ data }: NodeProps<FrameNode>) {
+  return (
+    <div className="map-frame">
+      <span className="map-frame-label">{data.name}</span>
+    </div>
+  );
+}
+
+const nodeTypes = { app: AppNodeView, frame: FrameView };
+
+/** Running entries by key; processes from the same folder share one box. */
+function liveByKey(entries: PortEntry[]) {
+  const map = new Map<string, { entry: PortEntry; ports: number[] }>();
+  for (const e of entries) {
+    if (e.kind === "system") continue;
+    const cur = map.get(e.key);
+    if (cur) cur.ports = [...new Set([...cur.ports, ...e.ports])].sort((a, b) => a - b);
+    else map.set(e.key, { entry: e, ports: [...e.ports] });
+  }
+  return map;
+}
+
+/** A dashed frame around each group's boxes, sized from where they sit now. */
+function framesFor(nodes: AppNode[], groups: Group[]): FrameNode[] {
+  return groups.flatMap((g) => {
+    const members = nodes.filter((n) => n.data.groupId === g.id);
+    if (!members.length) return [];
+    const x1 = Math.min(...members.map((n) => n.position.x));
+    const y1 = Math.min(...members.map((n) => n.position.y));
+    const x2 = Math.max(...members.map((n) => n.position.x + (n.measured?.width ?? NODE_W)));
+    const y2 = Math.max(...members.map((n) => n.position.y + (n.measured?.height ?? NODE_H)));
+    return [
+      {
+        id: `frame:${g.id}`,
+        type: "frame" as const,
+        position: { x: x1 - FRAME_PAD, y: y1 - FRAME_PAD - FRAME_LABEL },
+        // Fixed size: React Flow then treats the frame as measured and shows it
+        // (frames are rebuilt every render, so they never get measured).
+        width: x2 - x1 + FRAME_PAD * 2,
+        height: y2 - y1 + FRAME_PAD * 2 + FRAME_LABEL,
+        data: { name: g.name },
+        draggable: false,
+        selectable: false,
+        focusable: false,
+      },
+    ];
+  });
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+export function MapView({ entries, groups, log }: MapProps) {
+  const [state, setState] = useState<MapState | null>(null);
+  const [nodes, setNodes] = useState<AppNode[]>([]);
+  const { fitView } = useReactFlow();
+  const fitted = useRef(false);
+
+  useEffect(() => {
+    invoke<MapState>("get_map").then(setState);
+    const off = listen<MapState>("map-updated", (ev) => setState(ev.payload));
+    return () => void off.then((f) => f());
+  }, []);
+
+  const call = useCallback(
+    (label: string, p: Promise<MapState>) =>
+      p.then(setState).catch((err) => log(label, String(err), "err")),
+    [log],
+  );
+
+  const live = useMemo(() => liveByKey(entries), [entries]);
+
+  // Boxes = apps saved on the map + apps running now (the backend may not
+  // have recorded a brand-new one yet). Keeps positions the user is dragging.
+  useEffect(() => {
+    if (!state) return;
+    const groupOrder = new Map(groups.map((g, i) => [g.id, i]));
+    setNodes((prev) => {
+      const before = new Map(prev.map((n) => [n.id, n]));
+      const placed: AppNode[] = [];
+      const fresh: AppNode[] = [];
+      for (const key of new Set([...Object.keys(state.nodes), ...live.keys()])) {
+        const saved = state.nodes[key];
+        const run = live.get(key);
+        const data: AppData = run
+          ? {
+              name: displayName(run.entry),
+              ports: run.ports,
+              framework: run.entry.framework,
+              kind: run.entry.kind,
+              online: true,
+              groupId: run.entry.groupId,
+              entry: run.entry,
+            }
+          : { ...saved, online: false, entry: null };
+        const old = before.get(key);
+        const pos = old?.position ?? (saved?.x != null && saved?.y != null ? { x: saved.x, y: saved.y } : null);
+        const node: AppNode = { id: key, type: "app", position: pos ?? { x: 0, y: 0 }, data, selected: old?.selected };
+        (pos ? placed : fresh).push(node);
+      }
+      // New apps go below everything else: each group in its own block of
+      // rows (so group frames never overlap), apps without a group last.
+      if (fresh.length) {
+        let y = placed.length ? Math.max(...placed.map((n) => n.position.y)) + NODE_H + GAP_Y * 1.5 : 0;
+        const rank = (n: AppNode) => groupOrder.get(n.data.groupId ?? "") ?? Infinity;
+        const blocks = new Map<number, AppNode[]>();
+        for (const n of fresh) blocks.set(rank(n), [...(blocks.get(rank(n)) ?? []), n]);
+        for (const [, block] of [...blocks].sort(([a], [b]) => a - b)) {
+          block.sort((a, b) => a.data.name.localeCompare(b.data.name));
+          block.forEach((n, i) => {
+            n.position = { x: (i % PER_ROW) * (NODE_W + GAP_X), y: y + Math.floor(i / PER_ROW) * (NODE_H + GAP_Y) };
+          });
+          // Room for the frame's padding and label between blocks.
+          y += Math.ceil(block.length / PER_ROW) * (NODE_H + GAP_Y) + FRAME_PAD * 2 + FRAME_LABEL;
+        }
+      }
+      return [...placed, ...fresh];
+    });
+  }, [state, live, groups]);
+
+  // Save positions the backend does not have yet (apps placed automatically).
+  // Each one is sent once: if saving fails we don't retry on every render.
+  const sent = useRef(new Set<string>());
+  useEffect(() => {
+    if (!state) return;
+    const missing = nodes.filter((n) => state.nodes[n.id]?.x == null && state.nodes[n.id] && !sent.current.has(n.id));
+    if (missing.length) {
+      missing.forEach((n) => sent.current.add(n.id));
+      call("mapa", invoke("move_map_nodes", { moves: missing.map((n) => ({ key: n.id, ...n.position })) }));
+    }
+  }, [nodes, state, call]);
+
+  // Frame everything once, when the first boxes have been measured.
+  useEffect(() => {
+    if (fitted.current || !nodes.length || !nodes.every((n) => n.measured)) return;
+    fitted.current = true;
+    requestAnimationFrame(() => fitView({ padding: 0.15, maxZoom: 1.1 }));
+  }, [nodes, fitView]);
+
+  const frames = useMemo(() => framesFor(nodes, groups), [nodes, groups]);
+  const allNodes = useMemo<Node[]>(() => [...frames, ...nodes], [frames, nodes]);
+
+  const edges = useMemo<Edge[]>(() => {
+    const ids = new Set(nodes.map((n) => n.id));
+    return (state?.edges ?? [])
+      .filter((e) => ids.has(e.source) && ids.has(e.target))
+      .map((e) => {
+        const suggested = e.auto && !e.confirmed;
+        return {
+          id: e.id,
+          source: e.source,
+          target: e.target,
+          animated: suggested,
+          className: suggested ? "edge-suggested" : "edge-confirmed",
+          markerEnd: { type: MarkerType.ArrowClosed, width: 18, height: 18 },
+          label: suggested ? "detectada" : undefined,
+          data: { suggested },
+        };
+      });
+  }, [state, nodes]);
+
+  const onNodesChange = useCallback((changes: NodeChange[]) => {
+    // Frames are derived and boxes are never deleted from the keyboard.
+    const mine = changes.filter((c) => c.type !== "remove" && !("id" in c && c.id.startsWith("frame:")));
+    setNodes((nds) => applyNodeChanges(mine, nds) as AppNode[]);
+  }, []);
+
+  const onNodeDragStop = useCallback(
+    (_: unknown, __: Node, dragged: Node[]) => {
+      const moves = dragged.filter((n) => n.type === "app").map((n) => ({ key: n.id, ...n.position }));
+      if (moves.length) call("mapa", invoke("move_map_nodes", { moves }));
+    },
+    [call],
+  );
+
+  const onConnect = useCallback(
+    (c: Connection) => {
+      if (c.source && c.target) call("conexión", invoke("connect_apps", { source: c.source, target: c.target }));
+    },
+    [call],
+  );
+
+  const onEdgeClick = useCallback(
+    async (ev: React.MouseEvent, edge: Edge) => {
+      ev.preventDefault();
+      const suggested = Boolean(edge.data?.suggested);
+      const remove = () => call("conexión", invoke("remove_map_edge", { id: edge.id }));
+      const menu = await Menu.new({
+        items: suggested
+          ? [
+              { text: "Confirmar conexión", action: () => call("conexión", invoke("confirm_map_edge", { id: edge.id })) },
+              { text: "Descartar (no volver a sugerirla)", action: remove },
+            ]
+          : [{ text: "Eliminar conexión", action: remove }],
+      });
+      await menu.popup();
+    },
+    [call],
+  );
+
+  const onNodeContextMenu = useCallback(
+    async (ev: React.MouseEvent, node: Node) => {
+      ev.preventDefault();
+      if (node.type !== "app") return;
+      const { entry, name } = node.data as AppData;
+      const folder = entry ? (entry.projectRoot ?? entry.cwd) : null;
+      const run = (label: string, p: Promise<unknown>) => p.catch((err) => log(label, String(err), "err"));
+      const items = entry
+        ? [
+            { text: "Abrir carpeta", enabled: !!folder, action: () => folder && run(name, invoke("reveal_folder", { path: folder })) },
+            { text: "Abrir en editor", enabled: !!folder, action: () => folder && run(name, invoke("open_in_editor", { path: folder })) },
+            { item: "Separator" as const },
+            {
+              text: "Detener",
+              action: () => {
+                log(name, "deteniendo…");
+                run(
+                  name,
+                  entry.kind === "docker"
+                    ? invoke("stop_container", { name: entry.appName })
+                    : invoke("kill_process", { pid: entry.pid, force: false }),
+                );
+              },
+            },
+          ]
+        : [{ text: "Quitar del mapa", action: () => call(name, invoke("forget_map_node", { key: node.id })) }];
+      const menu = await Menu.new({ items });
+      await menu.popup();
+    },
+    [call, log],
+  );
+
+  if (!state) return null;
+
+  return (
+    <ReactFlow
+      nodes={allNodes}
+      edges={edges}
+      nodeTypes={nodeTypes}
+      onNodesChange={onNodesChange}
+      onNodeDragStop={onNodeDragStop}
+      onConnect={onConnect}
+      onEdgeClick={onEdgeClick}
+      onNodeContextMenu={onNodeContextMenu}
+      onEdgesDelete={(eds) => eds.forEach((e) => call("conexión", invoke("remove_map_edge", { id: e.id })))}
+      onBeforeDelete={async ({ edges: eds }) => ({ nodes: [], edges: eds })}
+      colorMode="system"
+      minZoom={0.2}
+      maxZoom={2}
+      proOptions={{ hideAttribution: true }}
+    >
+      <Background variant={BackgroundVariant.Dots} gap={20} size={1.2} />
+      <Controls showInteractive={false} />
+      <MiniMap
+        pannable
+        zoomable
+        nodeStrokeWidth={2}
+        nodeColor={(n) => (n.type === "frame" ? "transparent" : "var(--border)")}
+        nodeStrokeColor={(n) => (n.type === "frame" ? "var(--accent)" : "transparent")}
+      />
+      {nodes.length === 0 ? (
+        <Panel position="top-center" className="map-hint">
+          Cuando tengas apps corriendo, aparecerán aquí.
+        </Panel>
+      ) : (
+        // Until the first connection exists: once you've made one you know how.
+        !state.edges.some((e) => e.confirmed) && (
+          <Panel position="top-right" className="map-hint">
+            Arrastra desde el punto derecho de una app a otra para conectarlas.
+            <br />
+            Punteada = detectada sola · clic derecho = opciones
+          </Panel>
+        )
+      )}
+    </ReactFlow>
+  );
+}
