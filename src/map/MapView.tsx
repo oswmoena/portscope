@@ -105,6 +105,10 @@ type CanvasNode = AppNode | NoteNode | ShapeNode;
 const isApp = (n: Node): n is AppNode => n.type === "app";
 const isNoteKey = (key: string) => key.startsWith("note:");
 
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = IS_MAC ? "⌘" : "Ctrl+";
+const REDO_KEYS = IS_MAC ? "⌘⇧Z" : "Ctrl+Y";
+
 const NODE_W = 230;
 const NODE_H = 96;
 const GAP_X = 70;
@@ -243,6 +247,36 @@ export function MapView({ entries, groups, log }: MapProps) {
     await menu.popup();
   };
 
+  // Undo / redo: ⌘Z ⌘⇧Z on macOS, Ctrl+Z Ctrl+Y (or Ctrl+Shift+Z) elsewhere.
+  const undo = useCallback(() => {
+    setEditing(null);
+    call("mapa", invoke("undo_map"));
+  }, [call]);
+  const redo = useCallback(() => {
+    setEditing(null);
+    call("mapa", invoke("redo_map"));
+  }, [call]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      // Only while the map is on screen, and never while typing: text
+      // fields keep their own undo.
+      if (!wrapper.current?.offsetParent) return;
+      const t = e.target as HTMLElement;
+      if (t.closest("input, textarea, [contenteditable=true]")) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        undo();
+      } else if ((key === "z" && e.shiftKey) || (key === "y" && e.ctrlKey)) {
+        e.preventDefault();
+        redo();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undo, redo]);
+
   const doExport = async (format: ExportFormat) => {
     const viewport = wrapper.current?.querySelector<HTMLElement>(".react-flow__viewport");
     const all = getNodes();
@@ -352,7 +386,8 @@ export function MapView({ entries, groups, log }: MapProps) {
     const missing = nodes.filter((n) => state.nodes[n.id]?.x == null && state.nodes[n.id] && !sent.current.has(n.id));
     if (missing.length) {
       missing.forEach((n) => sent.current.add(n.id));
-      call("mapa", invoke("move_map_nodes", { moves: missing.map((n) => ({ key: n.id, ...n.position })) }));
+      // auto: placing new apps is not something to undo.
+      call("mapa", invoke("move_map_nodes", { moves: missing.map((n) => ({ key: n.id, ...n.position })), auto: true }));
     }
   }, [nodes, state, call]);
 
@@ -570,8 +605,17 @@ export function MapView({ entries, groups, log }: MapProps) {
       onNodeContextMenu={onNodeContextMenu}
       onPaneContextMenu={onPaneContextMenu}
       zoomOnDoubleClick={false}
-      onEdgesDelete={(eds) => eds.forEach((e) => call("conexión", invoke("remove_map_edge", { id: e.id })))}
-      onBeforeDelete={async ({ edges: eds }) => ({ nodes: [], edges: eds })}
+      // Backspace or Delete removes selected notes, shapes and connections
+      // (one undoable step). App boxes stay: they come back on the next scan.
+      deleteKeyCode={["Backspace", "Delete"]}
+      onBeforeDelete={async ({ nodes: nds, edges: eds }) => ({
+        nodes: nds.filter((n) => n.type === "note" || n.type === "shape"),
+        edges: eds,
+      })}
+      onDelete={({ nodes: nds, edges: eds }) => {
+        if (!nds.length && !eds.length) return;
+        call("mapa", invoke("delete_map_items", { notes: nds.map((n) => n.id), edges: eds.map((e) => e.id) }));
+      }}
       colorMode="system"
       minZoom={0.2}
       maxZoom={2}
@@ -601,6 +645,13 @@ export function MapView({ entries, groups, log }: MapProps) {
         </button>
         <button className="btn small map-tool" onClick={exportMenu} title="Guardar el mapa completo como imagen o PDF">
           Exportar ▾
+        </button>
+        <span className="toolbar-sep" />
+        <button className="btn small map-tool icon" onClick={undo} title={`Deshacer (${MOD}Z)`} aria-label="Deshacer">
+          ↶
+        </button>
+        <button className="btn small map-tool icon" onClick={redo} title={`Rehacer (${REDO_KEYS})`} aria-label="Rehacer">
+          ↷
         </button>
       </Panel>
       {nodes.length === 0 ? (

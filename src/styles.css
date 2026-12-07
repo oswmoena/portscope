@@ -308,7 +308,9 @@ body.map-mode .filters .toggle { visibility: hidden; }
 .react-flow__edge.edge-note path.react-flow__edge-path { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 2 4; }
 
 /* ---------- Shapes ---------- */
-.map-toolbar { display: flex; gap: 6px; }
+.map-toolbar { display: flex; gap: 6px; align-items: center; }
+.toolbar-sep { width: 1px; height: 18px; margin: 0 2px; background: var(--border); }
+.map-tool.icon { font-size: 15px; line-height: 1; padding: 4px 9px; }
 .shape {
   position: relative; width: 100%; height: 100%;
   display: flex; justify-content: center; align-items: center;

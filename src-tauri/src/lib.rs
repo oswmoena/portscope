@@ -147,12 +147,38 @@ fn get_map(app: AppHandle) -> MapState {
     map::current(&app)
 }
 
+/// `auto`: the view placing new apps by itself, which is not an undoable step.
 #[tauri::command]
-fn move_map_nodes(app: AppHandle, moves: Vec<NodePos>) -> Result<MapState, String> {
-    map::update(&app, |m| {
+fn move_map_nodes(app: AppHandle, moves: Vec<NodePos>, auto: Option<bool>) -> Result<MapState, String> {
+    let f = |m: &mut MapState| {
         m.move_nodes(&moves);
         Ok(())
+    };
+    if auto == Some(true) {
+        map::update_untracked(&app, f)
+    } else {
+        map::update(&app, f)
+    }
+}
+
+/// Deletes several notes/shapes and connections as one undoable step.
+#[tauri::command]
+fn delete_map_items(app: AppHandle, notes: Vec<String>, edges: Vec<String>) -> Result<MapState, String> {
+    map::update(&app, |m| {
+        edges.iter().for_each(|e| m.remove_edge(e));
+        notes.iter().for_each(|n| m.delete_note(n));
+        Ok(())
     })
+}
+
+#[tauri::command]
+fn undo_map(app: AppHandle) -> Result<MapState, String> {
+    map::step(&app, false)
+}
+
+#[tauri::command]
+fn redo_map(app: AppHandle) -> Result<MapState, String> {
+    map::step(&app, true)
 }
 
 #[tauri::command]
@@ -290,6 +316,9 @@ pub fn run() {
             add_note,
             update_note,
             delete_note,
+            delete_map_items,
+            undo_map,
+            redo_map,
             export_file
         ])
         .build(tauri::generate_context!())

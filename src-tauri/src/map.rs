@@ -135,7 +135,7 @@ pub struct MapEdge {
     pub confirmed: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MapState {
     pub nodes: HashMap<String, MapNode>,
@@ -283,6 +283,30 @@ impl MapState {
         self.edges.retain(|e| e.source != id && e.target != id);
     }
 
+    /// What the scanner keeps learning (new apps, their names and ports) wins
+    /// over an older snapshot; everything the user arranged comes from it.
+    /// Used by undo/redo so going back never forgets apps seen meanwhile.
+    pub fn restored_from(&self, snapshot: &MapState) -> MapState {
+        let mut out = snapshot.clone();
+        for (key, cur) in &self.nodes {
+            match out.nodes.get_mut(key) {
+                Some(n) => {
+                    n.name = cur.name.clone();
+                    n.ports = cur.ports.clone();
+                    n.framework = cur.framework.clone();
+                    n.kind = cur.kind;
+                    n.group_id = cur.group_id.clone();
+                }
+                // Missing from the snapshot means seen after it (apps only leave
+                // the map through `forget_node`, itself an undoable step): keep it.
+                None => {
+                    out.nodes.insert(key.clone(), cur.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Drawing over a suggested connection confirms it.
     pub fn connect(&mut self, source: &str, target: &str) -> Result<(), String> {
         if source == target {
@@ -336,15 +360,49 @@ impl MapState {
 // Persistence and app state
 // ---------------------------------------------------------------------------
 
+/// Undo/redo stacks of map snapshots for this session (not saved to disk).
+#[derive(Default)]
+pub struct History {
+    undo: Vec<MapState>,
+    redo: Vec<MapState>,
+}
+
+const HISTORY_MAX: usize = 100;
+
+impl History {
+    /// A user change is about to replace `before`.
+    fn record(&mut self, before: MapState) {
+        self.undo.push(before);
+        if self.undo.len() > HISTORY_MAX {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// The state to go back to from `current`, if any.
+    fn undo(&mut self, current: &MapState) -> Option<MapState> {
+        let snapshot = self.undo.pop()?;
+        self.redo.push(current.clone());
+        Some(current.restored_from(&snapshot))
+    }
+
+    fn redo(&mut self, current: &MapState) -> Option<MapState> {
+        let snapshot = self.redo.pop()?;
+        self.undo.push(current.clone());
+        Some(current.restored_from(&snapshot))
+    }
+}
+
 pub struct Store {
     path: Option<PathBuf>,
     state: Mutex<MapState>,
+    history: Mutex<History>,
 }
 
 pub fn setup(app: &AppHandle) {
     let path = persist::path(app, FILE_NAME);
     let state = path.as_deref().map(persist::load).unwrap_or_default();
-    app.manage(Store { path, state: Mutex::new(state) });
+    app.manage(Store { path, state: Mutex::new(state), history: Mutex::default() });
 }
 
 pub fn current(app: &AppHandle) -> MapState {
@@ -353,8 +411,23 @@ pub fn current(app: &AppHandle) -> MapState {
         .unwrap_or_default()
 }
 
-/// Changes the map, saves it and returns the new state.
+/// A user change: applies it, saves it, and makes it undoable.
 pub fn update<F>(app: &AppHandle, f: F) -> Result<MapState, String>
+where
+    F: FnOnce(&mut MapState) -> Result<(), String>,
+{
+    apply(app, f, true)
+}
+
+/// A change the view makes on its own (placing new apps): saved, not undoable.
+pub fn update_untracked<F>(app: &AppHandle, f: F) -> Result<MapState, String>
+where
+    F: FnOnce(&mut MapState) -> Result<(), String>,
+{
+    apply(app, f, false)
+}
+
+fn apply<F>(app: &AppHandle, f: F, track: bool) -> Result<MapState, String>
 where
     F: FnOnce(&mut MapState) -> Result<(), String>,
 {
@@ -362,6 +435,26 @@ where
     let mut state = store.state.lock().unwrap();
     let mut next = state.clone();
     f(&mut next)?;
+    if next == *state {
+        return Ok(next);
+    }
+    if let Some(path) = &store.path {
+        persist::save(path, &next)?;
+    }
+    if track {
+        store.history.lock().unwrap().record(state.clone());
+    }
+    *state = next;
+    Ok(state.clone())
+}
+
+/// Steps back (or forward) one user change. Unchanged if there is none.
+pub fn step(app: &AppHandle, forward: bool) -> Result<MapState, String> {
+    let store = app.state::<Store>();
+    let mut state = store.state.lock().unwrap();
+    let mut history = store.history.lock().unwrap();
+    let next = if forward { history.redo(&state) } else { history.undo(&state) };
+    let Some(next) = next else { return Ok(state.clone()) };
     if let Some(path) = &store.path {
         persist::save(path, &next)?;
     }
@@ -525,6 +618,51 @@ mod tests {
     fn old_notes_without_kind_load_as_notes() {
         let n: Note = serde_json::from_str(r#"{"x":1,"y":2,"width":200,"height":100,"text":"hola","color":"pink"}"#).unwrap();
         assert_eq!((n.kind.as_str(), n.valign.as_str(), n.halign.as_str(), n.size.as_str()), ("note", "center", "center", "m"));
+    }
+
+    #[test]
+    fn undo_and_redo_keep_what_the_scanner_learned() {
+        let mut m = MapState::default();
+        m.observe(&[entry("dir:/a", vec![1], Kind::Dev)], &[]);
+        let mut h = History::default();
+
+        // User adds a shape, then deletes it.
+        h.record(m.clone());
+        m.add_note("shape:1", 0.0, 0.0, "blue", "rect").unwrap();
+        h.record(m.clone());
+        m.delete_note("shape:1");
+        // Meanwhile the scanner sees a new app and new ports.
+        m.observe(&[entry("dir:/a", vec![1, 2], Kind::Dev), entry("dir:/b", vec![3], Kind::Dev)], &[]);
+
+        // Undo the delete: the shape is back, and nothing the scanner saw is lost.
+        m = h.undo(&m).unwrap();
+        assert!(m.notes.contains_key("shape:1"));
+        assert!(m.nodes.contains_key("dir:/b"));
+        assert_eq!(m.nodes["dir:/a"].ports, vec![1, 2]);
+
+        // Undo the add, then redo it.
+        m = h.undo(&m).unwrap();
+        assert!(m.notes.is_empty());
+        assert!(h.undo(&m).is_none(), "nothing left to undo");
+        m = h.redo(&m).unwrap();
+        assert!(m.notes.contains_key("shape:1"));
+
+        // A new change clears the redo stack.
+        h.record(m.clone());
+        m.set_node_color("dir:/a", Some("green")).unwrap();
+        assert!(h.redo(&m).is_none());
+    }
+
+    #[test]
+    fn undo_brings_back_a_forgotten_app_where_it_was() {
+        let mut m = MapState::default();
+        m.observe(&[entry("dir:/a", vec![1], Kind::Dev)], &[]);
+        m.move_nodes(&[NodePos { key: "dir:/a".into(), x: 7.0, y: 8.0 }]);
+        let mut h = History::default();
+        h.record(m.clone());
+        m.forget_node("dir:/a");
+        m = h.undo(&m).unwrap();
+        assert_eq!((m.nodes["dir:/a"].x, m.nodes["dir:/a"].y), (Some(7.0), Some(8.0)));
     }
 
     #[test]
