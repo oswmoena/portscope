@@ -8,7 +8,7 @@
 //!   or dismisses them, and a dismissed pair never comes back.
 //!
 //! Notes (sticky notes with ToDos, `note:<id>`) and shapes with text
-//! (`shape:<id>`: rectangles, ellipses, diamonds, free text) live on the same
+//! (`shape:<id>`: rectangles, ellipses, diamonds, arrows, free text) live on the same
 //! canvas as `Note`s with a `kind`; both can be linked to apps.
 //!
 //! Saved as `map.json` next to `labels.json`, keyed by `PortEntry::key`.
@@ -46,8 +46,10 @@ pub struct MapNode {
 pub const COLORS: &[&str] = &["yellow", "orange", "pink", "purple", "blue", "green", "gray"];
 const NOTE_MAX_CHARS: usize = 5000;
 /// `note` is a sticky note; the rest are shapes (`text` = text without a box).
-pub const KINDS: &[&str] = &["note", "rect", "rounded", "ellipse", "diamond", "text"];
-const VALIGNS: &[&str] = &["center", "top"];
+pub const KINDS: &[&str] = &["note", "rect", "rounded", "ellipse", "diamond", "arrow", "text"];
+const VALIGNS: &[&str] = &["top", "center", "bottom"];
+const HALIGNS: &[&str] = &["left", "center", "right"];
+const DIRS: &[&str] = &["right", "left", "up", "down"];
 const SIZES: &[&str] = &["s", "m", "l"];
 
 fn check(what: &str, value: &str, allowed: &[&str]) -> Result<(), String> {
@@ -77,8 +79,12 @@ pub struct Note {
     pub color: String,
     /// One of `KINDS`; old map.json files have none, so they are notes.
     pub kind: String,
-    /// Shapes: where the label sits (`center` or `top`, for big areas).
+    /// Shapes: label position, vertical (`top`, `center`, `bottom`)…
     pub valign: String,
+    /// …and horizontal (`left`, `center`, `right`).
+    pub halign: String,
+    /// Arrows: where they point (`right`, `left`, `up`, `down`).
+    pub dir: String,
     /// Shapes: label size (`s`, `m`, `l`).
     pub size: String,
 }
@@ -94,6 +100,8 @@ impl Default for Note {
             color: "yellow".into(),
             kind: "note".into(),
             valign: "center".into(),
+            halign: "center".into(),
+            dir: "right".into(),
             size: "m".into(),
         }
     }
@@ -110,6 +118,8 @@ pub struct NotePatch {
     pub width: Option<f64>,
     pub height: Option<f64>,
     pub valign: Option<String>,
+    pub halign: Option<String>,
+    pub dir: Option<String>,
     pub size: Option<String>,
 }
 
@@ -217,6 +227,7 @@ impl MapState {
             "note" => (220.0, 160.0),
             "text" => (220.0, 60.0),
             "ellipse" | "diamond" => (180.0, 120.0),
+            "arrow" => (200.0, 90.0),
             _ => (200.0, 110.0),
         };
         self.notes.insert(id.into(), Note { x, y, width, height, color: color.into(), kind: kind.into(), ..Note::default() });
@@ -230,6 +241,12 @@ impl MapState {
         if let Some(v) = &patch.valign {
             check("Alineación", v, VALIGNS)?;
         }
+        if let Some(h) = &patch.halign {
+            check("Alineación", h, HALIGNS)?;
+        }
+        if let Some(d) = &patch.dir {
+            check("Dirección", d, DIRS)?;
+        }
         if let Some(z) = &patch.size {
             check("Tamaño", z, SIZES)?;
         }
@@ -242,6 +259,12 @@ impl MapState {
         }
         if let Some(v) = patch.valign {
             note.valign = v;
+        }
+        if let Some(h) = patch.halign {
+            note.halign = h;
+        }
+        if let Some(d) = patch.dir {
+            note.dir = d;
         }
         if let Some(z) = patch.size {
             note.size = z;
@@ -481,14 +504,27 @@ mod tests {
         m.update_note("shape:1", patch).unwrap();
         let s = &m.notes["shape:1"];
         assert_eq!((s.text.as_str(), s.valign.as_str(), s.size.as_str(), s.width), ("Zona VPN", "top", "l", 60.0));
-        assert!(m.update_note("shape:1", NotePatch { valign: Some("bottom".into()), ..Default::default() }).is_err());
+        assert!(m.update_note("shape:1", NotePatch { valign: Some("middle".into()), ..Default::default() }).is_err());
+
+        // Text can sit anywhere: 3 vertical x 3 horizontal positions.
+        let corner = NotePatch { valign: Some("bottom".into()), halign: Some("right".into()), ..Default::default() };
+        m.update_note("shape:1", corner).unwrap();
+        assert_eq!((m.notes["shape:1"].valign.as_str(), m.notes["shape:1"].halign.as_str()), ("bottom", "right"));
+        assert!(m.update_note("shape:1", NotePatch { halign: Some("justify".into()), ..Default::default() }).is_err());
+
+        // Arrows point right until turned.
+        m.add_note("shape:2", 0.0, 0.0, "gray", "arrow").unwrap();
+        assert_eq!((m.notes["shape:2"].dir.as_str(), m.notes["shape:2"].width), ("right", 200.0));
+        m.update_note("shape:2", NotePatch { dir: Some("up".into()), ..Default::default() }).unwrap();
+        assert_eq!(m.notes["shape:2"].dir, "up");
+        assert!(m.update_note("shape:2", NotePatch { dir: Some("diagonal".into()), ..Default::default() }).is_err());
         assert!(m.update_note("shape:1", NotePatch { size: Some("xl".into()), ..Default::default() }).is_err());
     }
 
     #[test]
     fn old_notes_without_kind_load_as_notes() {
         let n: Note = serde_json::from_str(r#"{"x":1,"y":2,"width":200,"height":100,"text":"hola","color":"pink"}"#).unwrap();
-        assert_eq!((n.kind.as_str(), n.valign.as_str(), n.size.as_str()), ("note", "center", "m"));
+        assert_eq!((n.kind.as_str(), n.valign.as_str(), n.halign.as_str(), n.size.as_str()), ("note", "center", "center", "m"));
     }
 
     #[test]

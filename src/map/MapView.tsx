@@ -29,7 +29,18 @@ import "@xyflow/react/dist/style.css";
 import { displayName, type Group, type Kind, type PortEntry } from "../types";
 import { MapCtx, type MapCtxValue } from "./context";
 import { NoteNodeView, type NoteNode } from "./NoteNode";
-import { SHAPE_KINDS, SHAPE_NAMES, ShapeNodeView, type ShapeData, type ShapeKind, type ShapeNode } from "./ShapeNode";
+import {
+  DIR_NAMES,
+  SHAPE_KINDS,
+  SHAPE_NAMES,
+  ShapeNodeView,
+  type Dir,
+  type HAlign,
+  type ShapeData,
+  type ShapeKind,
+  type ShapeNode,
+  type VAlign,
+} from "./ShapeNode";
 import { exportName, renderMap, type ExportFormat } from "./export";
 import { COLORS, COLOR_NAMES, COLOR_VALUES, type Color } from "./palette";
 
@@ -58,7 +69,9 @@ interface SavedNote {
   text: string;
   color: string;
   kind: "note" | ShapeKind;
-  valign: "center" | "top";
+  valign: VAlign;
+  halign: HAlign;
+  dir: Dir;
   size: "s" | "m" | "l";
 }
 interface SavedEdge {
@@ -299,7 +312,15 @@ export function MapView({ entries, groups, log }: MapProps) {
         if ((note.kind ?? "note") === "note") {
           placed.push({ id, type: "note", ...geo, data: { text: note.text, color: note.color } });
         } else {
-          const data: ShapeData = { text: note.text, color: note.color, kind: note.kind as ShapeKind, valign: note.valign, size: note.size };
+          const data: ShapeData = {
+            text: note.text,
+            color: note.color,
+            kind: note.kind as ShapeKind,
+            valign: note.valign,
+            halign: note.halign,
+            dir: note.dir,
+            size: note.size,
+          };
           shapes.push({ id, type: "shape", ...geo, data });
         }
       }
@@ -431,9 +452,34 @@ export function MapView({ entries, groups, log }: MapProps) {
             { text: "Editar texto", action: () => setEditing(node.id) },
             colorMenu(d.color, (c) => c && update({ color: c }), false),
             { text: "Tamaño del texto", items: sizes.map(([z, label]) => ({ text: label, checked: d.size === z, action: () => update({ size: z }) })) },
-            ...(d.kind === "text"
-              ? []
-              : [{ text: "Texto arriba", checked: d.valign === "top", action: () => update({ valign: d.valign === "top" ? "center" : "top" }) }]),
+            {
+              text: "Alinear texto",
+              items: [
+                ...(["top", "center", "bottom"] as const).map((v) => ({
+                  text: { top: "Arriba", center: "Al medio", bottom: "Abajo" }[v],
+                  checked: d.valign === v,
+                  action: () => update({ valign: v }),
+                })),
+                { item: "Separator" as const },
+                ...(["left", "center", "right"] as const).map((h) => ({
+                  text: { left: "Izquierda", center: "Centro", right: "Derecha" }[h],
+                  checked: d.halign === h,
+                  action: () => update({ halign: h }),
+                })),
+              ],
+            },
+            ...(d.kind === "arrow"
+              ? [
+                  {
+                    text: "Dirección",
+                    items: (Object.keys(DIR_NAMES) as Dir[]).map((dir) => ({
+                      text: DIR_NAMES[dir],
+                      checked: d.dir === dir,
+                      action: () => update({ dir }),
+                    })),
+                  },
+                ]
+              : []),
             { item: "Separator" as const },
             { text: "Eliminar figura", action: () => call("figura", invoke("delete_note", { id: node.id })) },
           ],
