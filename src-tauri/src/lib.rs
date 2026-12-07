@@ -189,9 +189,45 @@ fn set_map_color(app: AppHandle, key: String, color: Option<String>) -> Result<M
     map::update(&app, |m| m.set_node_color(&key, color.as_deref()))
 }
 
+/// Adds a sticky note (`kind` = "note") or a shape ("rect", "ellipse", …).
 #[tauri::command]
-fn add_note(app: AppHandle, id: String, x: f64, y: f64, color: String) -> Result<MapState, String> {
-    map::update(&app, |m| m.add_note(&id, x, y, &color))
+fn add_note(app: AppHandle, id: String, x: f64, y: f64, color: String, kind: String) -> Result<MapState, String> {
+    map::update(&app, |m| m.add_note(&id, x, y, &color, &kind))
+}
+
+/// Asks where to save an exported map and writes it. `data` is a data URL or
+/// plain base64. Returns the saved path, or None if the user cancelled.
+#[tauri::command]
+async fn export_file(app: AppHandle, name: String, ext: String, data: String) -> Result<Option<String>, String> {
+    use base64::Engine;
+    use tauri_plugin_dialog::DialogExt;
+
+    let label = match ext.as_str() {
+        "png" => "Imagen PNG",
+        "jpg" => "Imagen JPEG",
+        "pdf" => "Documento PDF",
+        _ => return Err(format!("Formato no soportado: {ext}")),
+    };
+    let b64 = data.split_once(',').map_or(data.as_str(), |(_, d)| d);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("Exportación inválida: {e}"))?;
+
+    blocking(move || {
+        let Some(path) = app
+            .dialog()
+            .file()
+            .set_file_name(format!("{name}.{ext}"))
+            .add_filter(label, &[ext.as_str()])
+            .blocking_save_file()
+        else {
+            return Ok(None);
+        };
+        let path = path.into_path().map_err(|e| e.to_string())?;
+        std::fs::write(&path, bytes).map_err(|e| format!("No se pudo guardar: {e}"))?;
+        Ok(Some(path.display().to_string()))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -211,6 +247,7 @@ fn delete_note(app: AppHandle, id: String) -> Result<MapState, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             labels::setup(app.handle()); // before the tray, which shows the labels
             map::setup(app.handle());
@@ -252,7 +289,8 @@ pub fn run() {
             set_map_color,
             add_note,
             update_note,
-            delete_note
+            delete_note,
+            export_file
         ])
         .build(tauri::generate_context!())
         .expect("error while building PortScope")

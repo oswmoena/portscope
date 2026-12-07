@@ -7,8 +7,9 @@
 //!   (see `ports::local_links`). They start as suggestions; the user confirms
 //!   or dismisses them, and a dismissed pair never comes back.
 //!
-//! Notes (sticky notes with ToDos) live on the same canvas, keyed `note:<id>`;
-//! they can be linked to apps like any other connection.
+//! Notes (sticky notes with ToDos, `note:<id>`) and shapes with text
+//! (`shape:<id>`: rectangles, ellipses, diamonds, free text) live on the same
+//! canvas as `Note`s with a `kind`; both can be linked to apps.
 //!
 //! Saved as `map.json` next to `labels.json`, keyed by `PortEntry::key`.
 
@@ -44,6 +45,17 @@ pub struct MapNode {
 /// The palette shared by notes and app boxes (the view maps names to colors).
 pub const COLORS: &[&str] = &["yellow", "orange", "pink", "purple", "blue", "green", "gray"];
 const NOTE_MAX_CHARS: usize = 5000;
+/// `note` is a sticky note; the rest are shapes (`text` = text without a box).
+pub const KINDS: &[&str] = &["note", "rect", "rounded", "ellipse", "diamond", "text"];
+const VALIGNS: &[&str] = &["center", "top"];
+const SIZES: &[&str] = &["s", "m", "l"];
+
+fn check(what: &str, value: &str, allowed: &[&str]) -> Result<(), String> {
+    allowed
+        .contains(&value)
+        .then_some(())
+        .ok_or_else(|| format!("{what} desconocido: {value}"))
+}
 
 fn check_color(color: &str) -> Result<(), String> {
     COLORS
@@ -52,7 +64,8 @@ fn check_color(color: &str) -> Result<(), String> {
         .ok_or_else(|| format!("Color desconocido: {color}"))
 }
 
-/// A sticky note. Lines starting with `[ ]` / `[x]` are shown as ToDos.
+/// A sticky note or a shape. In notes, lines starting with `[ ]` / `[x]`
+/// are shown as ToDos; in shapes the text is a centred (or top) label.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Note {
@@ -62,11 +75,27 @@ pub struct Note {
     pub height: f64,
     pub text: String,
     pub color: String,
+    /// One of `KINDS`; old map.json files have none, so they are notes.
+    pub kind: String,
+    /// Shapes: where the label sits (`center` or `top`, for big areas).
+    pub valign: String,
+    /// Shapes: label size (`s`, `m`, `l`).
+    pub size: String,
 }
 
 impl Default for Note {
     fn default() -> Self {
-        Note { x: 0.0, y: 0.0, width: 220.0, height: 160.0, text: String::new(), color: "yellow".into() }
+        Note {
+            x: 0.0,
+            y: 0.0,
+            width: 220.0,
+            height: 160.0,
+            text: String::new(),
+            color: "yellow".into(),
+            kind: "note".into(),
+            valign: "center".into(),
+            size: "m".into(),
+        }
     }
 }
 
@@ -80,6 +109,8 @@ pub struct NotePatch {
     pub y: Option<f64>,
     pub width: Option<f64>,
     pub height: Option<f64>,
+    pub valign: Option<String>,
+    pub size: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -174,13 +205,21 @@ impl MapState {
         Ok(())
     }
 
-    /// The view picks the id, so it can open the new note for editing right away.
-    pub fn add_note(&mut self, id: &str, x: f64, y: f64, color: &str) -> Result<(), String> {
-        if !id.starts_with("note:") || id.len() < 6 || self.notes.contains_key(id) {
-            return Err("Id de nota inválido".into());
+    /// The view picks the id, so it can open the new item for editing right away.
+    pub fn add_note(&mut self, id: &str, x: f64, y: f64, color: &str, kind: &str) -> Result<(), String> {
+        check("Tipo", kind, KINDS)?;
+        let prefix = if kind == "note" { "note:" } else { "shape:" };
+        if !id.starts_with(prefix) || id.len() <= prefix.len() || self.notes.contains_key(id) {
+            return Err("Id inválido".into());
         }
         check_color(color)?;
-        self.notes.insert(id.into(), Note { x, y, color: color.into(), ..Note::default() });
+        let (width, height) = match kind {
+            "note" => (220.0, 160.0),
+            "text" => (220.0, 60.0),
+            "ellipse" | "diamond" => (180.0, 120.0),
+            _ => (200.0, 110.0),
+        };
+        self.notes.insert(id.into(), Note { x, y, width, height, color: color.into(), kind: kind.into(), ..Note::default() });
         Ok(())
     }
 
@@ -188,18 +227,31 @@ impl MapState {
         if let Some(c) = &patch.color {
             check_color(c)?;
         }
-        let note = self.notes.get_mut(id).ok_or("Esa nota ya no existe")?;
+        if let Some(v) = &patch.valign {
+            check("Alineación", v, VALIGNS)?;
+        }
+        if let Some(z) = &patch.size {
+            check("Tamaño", z, SIZES)?;
+        }
+        let note = self.notes.get_mut(id).ok_or("Eso ya no existe")?;
         if let Some(t) = patch.text {
             note.text = t.chars().take(NOTE_MAX_CHARS).collect();
         }
         if let Some(c) = patch.color {
             note.color = c;
         }
+        if let Some(v) = patch.valign {
+            note.valign = v;
+        }
+        if let Some(z) = patch.size {
+            note.size = z;
+        }
         note.x = patch.x.unwrap_or(note.x);
         note.y = patch.y.unwrap_or(note.y);
         // Never smaller than something you can still grab.
-        note.width = patch.width.unwrap_or(note.width).max(140.0);
-        note.height = patch.height.unwrap_or(note.height).max(80.0);
+        let (min_w, min_h) = if note.kind == "note" { (140.0, 80.0) } else { (60.0, 32.0) };
+        note.width = patch.width.unwrap_or(note.width).max(min_w);
+        note.height = patch.height.unwrap_or(note.height).max(min_h);
         Ok(())
     }
 
@@ -391,10 +443,10 @@ mod tests {
     fn notes_lifecycle() {
         let mut m = MapState::default();
         m.observe(&[entry("dir:/a", vec![1], Kind::Dev)], &[]);
-        assert!(m.add_note("x", 0.0, 0.0, "yellow").is_err(), "ids must start with note:");
-        assert!(m.add_note("note:1", 0.0, 0.0, "red").is_err(), "only palette colors");
-        m.add_note("note:1", 5.0, 6.0, "blue").unwrap();
-        assert!(m.add_note("note:1", 0.0, 0.0, "blue").is_err(), "no duplicate ids");
+        assert!(m.add_note("x", 0.0, 0.0, "yellow", "note").is_err(), "ids must start with note:");
+        assert!(m.add_note("note:1", 0.0, 0.0, "red", "note").is_err(), "only palette colors");
+        m.add_note("note:1", 5.0, 6.0, "blue", "note").unwrap();
+        assert!(m.add_note("note:1", 0.0, 0.0, "blue", "note").is_err(), "no duplicate ids");
 
         m.update_note("note:1", NotePatch { text: Some("[ ] VPN".into()), width: Some(10.0), ..Default::default() }).unwrap();
         let n = &m.notes["note:1"];
@@ -408,6 +460,35 @@ mod tests {
 
         m.delete_note("note:1");
         assert!(m.notes.is_empty() && m.edges.is_empty(), "its links go with it");
+    }
+
+    #[test]
+    fn shapes_with_text() {
+        let mut m = MapState::default();
+        assert!(m.add_note("shape:1", 0.0, 0.0, "blue", "hexagon").is_err(), "only known shapes");
+        assert!(m.add_note("note:1", 0.0, 0.0, "blue", "rect").is_err(), "shapes use the shape: prefix");
+        m.add_note("shape:1", 0.0, 0.0, "blue", "ellipse").unwrap();
+        let s = &m.notes["shape:1"];
+        assert_eq!((s.kind.as_str(), s.width, s.height, s.valign.as_str()), ("ellipse", 180.0, 120.0, "center"));
+
+        let patch = NotePatch {
+            text: Some("Zona VPN".into()),
+            valign: Some("top".into()),
+            size: Some("l".into()),
+            width: Some(10.0),
+            ..Default::default()
+        };
+        m.update_note("shape:1", patch).unwrap();
+        let s = &m.notes["shape:1"];
+        assert_eq!((s.text.as_str(), s.valign.as_str(), s.size.as_str(), s.width), ("Zona VPN", "top", "l", 60.0));
+        assert!(m.update_note("shape:1", NotePatch { valign: Some("bottom".into()), ..Default::default() }).is_err());
+        assert!(m.update_note("shape:1", NotePatch { size: Some("xl".into()), ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn old_notes_without_kind_load_as_notes() {
+        let n: Note = serde_json::from_str(r#"{"x":1,"y":2,"width":200,"height":100,"text":"hola","color":"pink"}"#).unwrap();
+        assert_eq!((n.kind.as_str(), n.valign.as_str(), n.size.as_str()), ("note", "center", "m"));
     }
 
     #[test]
