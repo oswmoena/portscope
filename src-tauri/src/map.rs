@@ -7,6 +7,9 @@
 //!   (see `ports::local_links`). They start as suggestions; the user confirms
 //!   or dismisses them, and a dismissed pair never comes back.
 //!
+//! Notes (sticky notes with ToDos) live on the same canvas, keyed `note:<id>`;
+//! they can be linked to apps like any other connection.
+//!
 //! Saved as `map.json` next to `labels.json`, keyed by `PortEntry::key`.
 
 use crate::persist;
@@ -34,6 +37,49 @@ pub struct MapNode {
     pub kind: Kind,
     /// Last known group, so a stopped app still sits inside its group's frame.
     pub group_id: Option<String>,
+    /// One of `COLORS`, chosen by the user.
+    pub color: Option<String>,
+}
+
+/// The palette shared by notes and app boxes (the view maps names to colors).
+pub const COLORS: &[&str] = &["yellow", "orange", "pink", "purple", "blue", "green", "gray"];
+const NOTE_MAX_CHARS: usize = 5000;
+
+fn check_color(color: &str) -> Result<(), String> {
+    COLORS
+        .contains(&color)
+        .then_some(())
+        .ok_or_else(|| format!("Color desconocido: {color}"))
+}
+
+/// A sticky note. Lines starting with `[ ]` / `[x]` are shown as ToDos.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Note {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub text: String,
+    pub color: String,
+}
+
+impl Default for Note {
+    fn default() -> Self {
+        Note { x: 0.0, y: 0.0, width: 220.0, height: 160.0, text: String::new(), color: "yellow".into() }
+    }
+}
+
+/// Fields to change on a note; the rest stay as they are.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotePatch {
+    pub text: Option<String>,
+    pub color: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub width: Option<f64>,
+    pub height: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -55,6 +101,8 @@ pub struct MapState {
     pub edges: Vec<MapEdge>,
     /// `source->target` pairs the user dismissed; never suggested again.
     pub dismissed: BTreeSet<String>,
+    /// Sticky notes by id (`note:<uuid>`).
+    pub notes: HashMap<String, Note>,
 }
 
 #[derive(Deserialize)]
@@ -106,8 +154,58 @@ impl MapState {
         for m in moves {
             if let Some(n) = self.nodes.get_mut(&m.key) {
                 (n.x, n.y) = (Some(m.x), Some(m.y));
+            } else if let Some(n) = self.notes.get_mut(&m.key) {
+                (n.x, n.y) = (m.x, m.y);
             }
         }
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.nodes.contains_key(key) || self.notes.contains_key(key)
+    }
+
+    /// `None` goes back to the default look.
+    pub fn set_node_color(&mut self, key: &str, color: Option<&str>) -> Result<(), String> {
+        if let Some(c) = color {
+            check_color(c)?;
+        }
+        let node = self.nodes.get_mut(key).ok_or("Esa app ya no está en el mapa")?;
+        node.color = color.map(String::from);
+        Ok(())
+    }
+
+    /// The view picks the id, so it can open the new note for editing right away.
+    pub fn add_note(&mut self, id: &str, x: f64, y: f64, color: &str) -> Result<(), String> {
+        if !id.starts_with("note:") || id.len() < 6 || self.notes.contains_key(id) {
+            return Err("Id de nota inválido".into());
+        }
+        check_color(color)?;
+        self.notes.insert(id.into(), Note { x, y, color: color.into(), ..Note::default() });
+        Ok(())
+    }
+
+    pub fn update_note(&mut self, id: &str, patch: NotePatch) -> Result<(), String> {
+        if let Some(c) = &patch.color {
+            check_color(c)?;
+        }
+        let note = self.notes.get_mut(id).ok_or("Esa nota ya no existe")?;
+        if let Some(t) = patch.text {
+            note.text = t.chars().take(NOTE_MAX_CHARS).collect();
+        }
+        if let Some(c) = patch.color {
+            note.color = c;
+        }
+        note.x = patch.x.unwrap_or(note.x);
+        note.y = patch.y.unwrap_or(note.y);
+        // Never smaller than something you can still grab.
+        note.width = patch.width.unwrap_or(note.width).max(140.0);
+        note.height = patch.height.unwrap_or(note.height).max(80.0);
+        Ok(())
+    }
+
+    pub fn delete_note(&mut self, id: &str) {
+        self.notes.remove(id);
+        self.edges.retain(|e| e.source != id && e.target != id);
     }
 
     /// Drawing over a suggested connection confirms it.
@@ -115,8 +213,8 @@ impl MapState {
         if source == target {
             return Err("Una app no se puede conectar consigo misma".into());
         }
-        if !self.nodes.contains_key(source) || !self.nodes.contains_key(target) {
-            return Err("Esa app ya no está en el mapa".into());
+        if !self.has(source) || !self.has(target) {
+            return Err("Eso ya no está en el mapa".into());
         }
         match self.edge_between(source, target) {
             Some(i) => self.edges[i].confirmed = true,
@@ -287,6 +385,44 @@ mod tests {
         m.connect("dir:/a", "dir:/b").unwrap();
         assert_eq!(m.edges.len(), 1);
         assert!(m.edges[0].auto && m.edges[0].confirmed);
+    }
+
+    #[test]
+    fn notes_lifecycle() {
+        let mut m = MapState::default();
+        m.observe(&[entry("dir:/a", vec![1], Kind::Dev)], &[]);
+        assert!(m.add_note("x", 0.0, 0.0, "yellow").is_err(), "ids must start with note:");
+        assert!(m.add_note("note:1", 0.0, 0.0, "red").is_err(), "only palette colors");
+        m.add_note("note:1", 5.0, 6.0, "blue").unwrap();
+        assert!(m.add_note("note:1", 0.0, 0.0, "blue").is_err(), "no duplicate ids");
+
+        m.update_note("note:1", NotePatch { text: Some("[ ] VPN".into()), width: Some(10.0), ..Default::default() }).unwrap();
+        let n = &m.notes["note:1"];
+        assert_eq!((n.text.as_str(), n.color.as_str(), n.x, n.width), ("[ ] VPN", "blue", 5.0, 140.0));
+        assert!(m.update_note("note:1", NotePatch { color: Some("teal".into()), ..Default::default() }).is_err());
+
+        // A note can be linked to an app, and moves like one.
+        m.connect("note:1", "dir:/a").unwrap();
+        m.move_nodes(&[NodePos { key: "note:1".into(), x: 50.0, y: 60.0 }]);
+        assert_eq!((m.notes["note:1"].x, m.notes["note:1"].y), (50.0, 60.0));
+
+        m.delete_note("note:1");
+        assert!(m.notes.is_empty() && m.edges.is_empty(), "its links go with it");
+    }
+
+    #[test]
+    fn colors_app_boxes() {
+        let mut m = MapState::default();
+        m.observe(&[entry("dir:/a", vec![1], Kind::Dev)], &[]);
+        m.set_node_color("dir:/a", Some("green")).unwrap();
+        assert_eq!(m.nodes["dir:/a"].color.as_deref(), Some("green"));
+        // Scans don't wipe the user's color.
+        m.observe(&[entry("dir:/a", vec![1, 2], Kind::Dev)], &[]);
+        assert_eq!(m.nodes["dir:/a"].color.as_deref(), Some("green"));
+        m.set_node_color("dir:/a", None).unwrap();
+        assert_eq!(m.nodes["dir:/a"].color, None);
+        assert!(m.set_node_color("dir:/a", Some("neon")).is_err());
+        assert!(m.set_node_color("dir:/zzz", Some("green")).is_err());
     }
 
     #[test]
