@@ -7,7 +7,7 @@ mod tray;
 mod updater;
 
 use labels::Group;
-use map::{MapState, NodePos};
+use map::{MapState, NodePos, NotePatch};
 use ports::PortEntry;
 use tauri::{AppHandle, WindowEvent};
 
@@ -184,6 +184,29 @@ fn forget_map_node(app: AppHandle, key: String) -> Result<MapState, String> {
     })
 }
 
+#[tauri::command]
+fn set_map_color(app: AppHandle, key: String, color: Option<String>) -> Result<MapState, String> {
+    map::update(&app, |m| m.set_node_color(&key, color.as_deref()))
+}
+
+#[tauri::command]
+fn add_note(app: AppHandle, id: String, x: f64, y: f64, color: String) -> Result<MapState, String> {
+    map::update(&app, |m| m.add_note(&id, x, y, &color))
+}
+
+#[tauri::command]
+fn update_note(app: AppHandle, id: String, patch: NotePatch) -> Result<MapState, String> {
+    map::update(&app, |m| m.update_note(&id, patch))
+}
+
+#[tauri::command]
+fn delete_note(app: AppHandle, id: String) -> Result<MapState, String> {
+    map::update(&app, |m| {
+        m.delete_note(&id);
+        Ok(())
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -225,7 +248,11 @@ pub fn run() {
             connect_apps,
             confirm_map_edge,
             remove_map_edge,
-            forget_map_node
+            forget_map_node,
+            set_map_color,
+            add_note,
+            update_note,
+            delete_note
         ])
         .build(tauri::generate_context!())
         .expect("error while building PortScope")
