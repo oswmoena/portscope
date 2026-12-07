@@ -31,6 +31,9 @@ pub enum Kind {
 pub struct PortEntry {
     /// Stable id for the UI: `pid:<n>` or `docker:<name>`.
     pub id: String,
+    /// Stable identity for the user's labels: `dir:<folder>`, `docker:<name>`
+    /// or `proc:<process>`. Unlike `id`, it survives restarts.
+    pub key: String,
     pub pid: u32,
     pub process: String,
     pub command: String,
@@ -40,6 +43,10 @@ pub struct PortEntry {
     pub cwd: Option<String>,
     pub project_root: Option<String>,
     pub app_name: String,
+    /// Name the user gave it (see labels.rs).
+    pub custom_name: Option<String>,
+    /// Group the user put it in (see labels.rs).
+    pub group_id: Option<String>,
     pub framework: Option<String>,
     pub kind: Kind,
 }
@@ -617,6 +624,7 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
         };
         entries.push(PortEntry {
             id: format!("docker:{}", c.name),
+            key: format!("docker:{}", c.name),
             pid,
             process,
             command: format!("docker container {}", c.name),
@@ -625,6 +633,8 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
             cwd: None,
             project_root: None,
             app_name: c.name.clone(),
+            custom_name: None,
+            group_id: None,
             framework: Some(c.image.clone()),
             kind: Kind::Docker,
         });
@@ -670,6 +680,13 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
                 .unwrap_or_else(|| bare.to_string()),
         };
 
+        // A user binary outside any project: its own folder is the useful one
+        // (cloud_sql_proxy_prod), not the folder the script was started from.
+        let project_root = root
+            .or_else(|| exe.as_deref().and_then(Path::parent).map(Path::to_path_buf))
+            .map(|r| r.display().to_string());
+        let key = entry_key(project_root.as_deref(), cwd.as_deref(), kind, &l.process);
+
         entries.push(PortEntry {
             id: format!("pid:{}", l.pid),
             pid: l.pid,
@@ -678,12 +695,11 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
             ports: l.ports.into_iter().collect(),
             exposed: l.exposed,
             cwd,
-            // A user binary outside any project: its own folder is the useful one
-            // (cloud_sql_proxy_prod), not the folder the script was started from.
-            project_root: root
-                .or_else(|| exe.as_deref().and_then(Path::parent).map(Path::to_path_buf))
-                .map(|r| r.display().to_string()),
+            key,
+            project_root,
             app_name,
+            custom_name: None,
+            group_id: None,
             framework,
             kind,
         });
@@ -691,6 +707,15 @@ pub fn list_ports() -> Result<Vec<PortEntry>, String> {
 
     entries.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.ports.first().cmp(&b.ports.first())));
     Ok(entries)
+}
+
+/// Identity for labels: the folder for dev processes, the name for system ones.
+fn entry_key(project_root: Option<&str>, cwd: Option<&str>, kind: Kind, process: &str) -> String {
+    let folder = project_root.or(cwd.filter(|_| kind != Kind::System));
+    match folder {
+        Some(f) => format!("dir:{f}"),
+        None => format!("proc:{}", process.strip_suffix(".exe").unwrap_or(process)),
+    }
 }
 
 /// First port in `[start, end]` that no process is listening on and that we can bind.
@@ -804,6 +829,14 @@ mod tests {
         assert_eq!(binary_name(&bin, "cloud_sql_proxy"), "cloud_sql_proxy_prod");
         assert_eq!(exe_from_command("node server.js"), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keys_follow_the_folder_not_the_pid() {
+        assert_eq!(entry_key(Some("/p/api"), Some("/p/api/src"), Kind::Dev, "node"), "dir:/p/api");
+        assert_eq!(entry_key(None, Some("/Users/me/x"), Kind::Dev, "node"), "dir:/Users/me/x");
+        assert_eq!(entry_key(None, Some("/"), Kind::System, "rapportd"), "proc:rapportd");
+        assert_eq!(entry_key(None, None, Kind::System, "svchost.exe"), "proc:svchost");
     }
 
     #[test]

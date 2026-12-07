@@ -177,6 +177,45 @@ tbody tr.fresh { animation: flash 1.4s ease-out; }
 
 .actions { display: flex; gap: 6px; justify-content: flex-end; }
 
+/* ---------- Groups ---------- */
+tbody tr.group-row td {
+  padding: 7px 10px; cursor: pointer;
+  background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+}
+tbody tr.group-row:hover td { background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+tbody tr.group-row.loose td { cursor: default; background: var(--panel); }
+.group-head { display: flex; align-items: center; gap: 8px; }
+.group-head .actions { margin-left: auto; }
+.group-name { font-weight: 650; }
+.group-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.chev {
+  display: grid; place-items: center; width: 20px; height: 20px; padding: 0;
+  border: 0; border-radius: 5px; background: none; color: var(--muted); cursor: pointer;
+  transition: transform .15s ease;
+}
+.chev.open { transform: rotate(90deg); }
+.chev:hover { color: var(--text); }
+/* Members sit slightly indented under their group header. */
+tbody tr.group-row:not(.loose) ~ tr:not(.group-row) td:nth-child(2) { padding-left: 18px; }
+tbody tr.group-row.loose ~ tr:not(.group-row) td:nth-child(2) { padding-left: 10px; }
+
+/* ---------- Name dialog ---------- */
+.name-dialog {
+  width: min(420px, calc(100vw - 32px)); padding: 18px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--panel); color: var(--text);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, .28);
+}
+.name-dialog::backdrop { background: rgba(0, 0, 0, .35); }
+.name-dialog form { display: flex; flex-direction: column; gap: 10px; }
+.name-dialog label { font-weight: 650; }
+.name-dialog input {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg); color: var(--text); font: inherit;
+}
+.name-dialog input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
 .empty { padding: 48px 20px; text-align: center; color: var(--muted); }
 
 /* ---------- Log ---------- */

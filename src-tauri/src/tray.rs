@@ -5,6 +5,7 @@
 //! through the `ports-updated` event.
 
 use crate::actions;
+use crate::labels;
 use crate::updater;
 use crate::ports::{self, Kind, PortEntry};
 use serde::Serialize;
@@ -73,7 +74,8 @@ pub fn refresh(app: &AppHandle) {
 }
 
 /// Stores a new snapshot; if it changed, updates the tray and notifies the window.
-pub fn publish(app: &AppHandle, entries: Vec<PortEntry>) {
+pub fn publish(app: &AppHandle, mut entries: Vec<PortEntry>) {
+    labels::apply(app, &mut entries);
     let state = app.state::<Snapshot>();
     let json = serde_json::to_string(&entries).unwrap_or_default();
     {
@@ -101,6 +103,49 @@ pub fn rebuild_menu(app: &AppHandle) {
         }
         set_count_title(&handle, &entries);
     });
+}
+
+/// Re-applies the labels to the last snapshot (after a rename or a group change).
+pub fn republish(app: &AppHandle) {
+    let entries = app.state::<Snapshot>().entries.lock().unwrap().clone();
+    publish(app, entries);
+}
+
+pub fn display_name(e: &PortEntry) -> &str {
+    e.custom_name.as_deref().unwrap_or(&e.app_name)
+}
+
+/// Stops one app (SIGTERM / taskkill, or `docker stop`).
+fn stop_entry(e: &PortEntry) -> Result<(), String> {
+    if e.kind == Kind::Docker {
+        actions::stop_container(&e.app_name)
+    } else {
+        actions::kill_process(e.pid, false)
+    }
+}
+
+/// Stops every running app in a group, then rescans.
+pub fn stop_group(app: &AppHandle, group_id: &str) {
+    let members: Vec<PortEntry> = app
+        .state::<Snapshot>()
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.group_id.as_deref() == Some(group_id))
+        .cloned()
+        .collect();
+    let name = labels::current(app)
+        .group(group_id)
+        .map_or_else(|| "grupo".to_string(), |g| g.name.clone());
+    log(app, &name, format!("deteniendo {} apps…", members.len()), "");
+    for e in &members {
+        if let Err(err) = stop_entry(e) {
+            log(app, display_name(e), err, "err");
+        }
+    }
+    thread::sleep(Duration::from_millis(700));
+    refresh(app);
 }
 
 fn app_count(entries: &[PortEntry]) -> usize {
@@ -134,7 +179,23 @@ fn build_menu(app: &AppHandle, entries: &[PortEntry]) -> tauri::Result<Menu<Wry>
     };
 
     let mut menu = MenuBuilder::new(app).item(&MenuItemBuilder::new(header).enabled(false).build(app)?);
-    for e in apps {
+
+    // Each group with running apps becomes a submenu, in the user's order;
+    // apps without a group stay at the top level.
+    let groups = labels::current(app).groups;
+    for g in &groups {
+        let members: Vec<&&PortEntry> = apps.iter().filter(|e| e.group_id.as_deref() == Some(g.id.as_str())).collect();
+        if members.is_empty() {
+            continue;
+        }
+        let mut sub = SubmenuBuilder::new(app, format!("{}    ({})", g.name, members.len()));
+        for e in members {
+            sub = sub.item(&app_submenu(app, e)?);
+        }
+        let stop = MenuItemBuilder::with_id(format!("stopgroup:{}", g.id), "Detener grupo").build(app)?;
+        menu = menu.item(&sub.separator().item(&stop).build()?);
+    }
+    for e in apps.iter().filter(|e| e.group_id.is_none()) {
         menu = menu.item(&app_submenu(app, e)?);
     }
     menu = menu.separator();
@@ -148,7 +209,7 @@ fn build_menu(app: &AppHandle, entries: &[PortEntry]) -> tauri::Result<Menu<Wry>
 
 fn app_submenu(app: &AppHandle, e: &PortEntry) -> tauri::Result<Submenu<Wry>> {
     let ports = e.ports.iter().map(|p| format!(":{p}")).collect::<Vec<_>>().join("  ");
-    let mut sub = SubmenuBuilder::new(app, format!("{}    {}", e.app_name, ports));
+    let mut sub = SubmenuBuilder::new(app, format!("{}    {}", display_name(e), ports));
 
     if let Some(fw) = &e.framework {
         sub = sub.item(&MenuItemBuilder::new(fw).enabled(false).build(app)?).separator();
@@ -203,21 +264,22 @@ fn on_menu(app: &AppHandle, id: &str) {
                     "reveal" => folder(&e).map_or(Ok(()), |f| actions::reveal_folder(&f)),
                     "editor" => folder(&e).map_or(Ok(()), |f| actions::open_in_editor(&f)),
                     _ => {
-                        log(&app, &e.app_name, "deteniendo…", "");
-                        let r = if e.kind == Kind::Docker {
-                            actions::stop_container(&e.app_name)
-                        } else {
-                            actions::kill_process(e.pid, false)
-                        };
+                        log(&app, display_name(&e), "deteniendo…", "");
+                        let r = stop_entry(&e);
                         thread::sleep(Duration::from_millis(700));
                         refresh(&app);
                         r
                     }
                 };
                 if let Err(err) = result {
-                    log(&app, &e.app_name, err, "err");
+                    log(&app, display_name(&e), err, "err");
                 }
             });
+        }
+        "stopgroup" => {
+            let app = app.clone();
+            let id = arg.to_string();
+            thread::spawn(move || stop_group(&app, &id));
         }
         "update" => {
             let app = app.clone();
