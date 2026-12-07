@@ -307,6 +307,59 @@ body.map-mode .filters .toggle { visibility: hidden; }
 .note-resize-handle { width: 8px !important; height: 8px !important; border-radius: 2px; background: var(--c) !important; border: 0 !important; }
 .react-flow__edge.edge-note path.react-flow__edge-path { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 2 4; }
 
+/* ---------- Shapes ---------- */
+.map-toolbar { display: flex; gap: 6px; align-items: center; }
+.toolbar-sep { width: 1px; height: 18px; margin: 0 2px; background: var(--border); }
+.map-tool.icon { font-size: 15px; line-height: 1; padding: 4px 9px; }
+.shape {
+  position: relative; width: 100%; height: 100%;
+  display: flex; justify-content: center; align-items: center;
+  padding: 8px 12px; text-align: center; color: var(--text);
+}
+.shape.v-top { align-items: flex-start; }
+.shape.v-bottom { align-items: flex-end; }
+.shape.h-left { justify-content: flex-start; text-align: left; }
+.shape.h-right { justify-content: flex-end; text-align: right; }
+.shape.k-rect, .shape.k-rounded {
+  border: 2px solid var(--c);
+  background: color-mix(in srgb, var(--c) 12%, transparent);
+}
+.shape.k-rect { border-radius: 3px; }
+.shape.k-rounded { border-radius: 16px; }
+.shape-svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.shape-svg ellipse, .shape-svg polygon {
+  fill: color-mix(in srgb, var(--c) 12%, transparent); stroke: var(--c); stroke-width: 2;
+}
+.shape.k-diamond { padding: 18% 22%; }
+.shape.k-ellipse { padding: 10% 14%; }
+/* Arrows: keep the text inside the shaft, away from the head. */
+.shape.k-arrow.d-right { padding: 6% 34% 6% 6%; }
+.shape.k-arrow.d-left { padding: 6% 6% 6% 34%; }
+.shape.k-arrow.d-up { padding: 34% 32% 6%; }
+.shape.k-arrow.d-down { padding: 6% 32% 34%; }
+.shape-label, .shape-edit { position: relative; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; font-weight: 600; line-height: 1.25; }
+.shape-edit {
+  width: 100%; height: 100%; resize: none; padding: 0; border: 0; outline: 0;
+  background: transparent; color: inherit; font: inherit; font-weight: 600; text-align: inherit;
+}
+.shape.z-s { font-size: 12px; }
+.shape.z-m { font-size: 14px; }
+.shape.z-l { font-size: 20px; }
+/* Free text: no box; the color tints the letters (gray = normal text). */
+.shape.k-text { padding: 2px 4px; }
+.shape.k-text:not(.c-gray) { color: var(--c); }
+.shape.k-text.z-s { font-size: 14px; }
+.shape.k-text.z-m { font-size: 18px; }
+.shape.k-text.z-l { font-size: 28px; }
+.react-flow__node-shape.selected .shape.k-text { outline: 1px dashed var(--border); }
+.tools-sep { width: 1px; height: 16px; margin: 0 3px; background: var(--border); }
+.tool-icon {
+  display: grid; place-items: center; width: 22px; height: 22px; padding: 0;
+  border: 0; border-radius: 5px; background: none; color: var(--muted); cursor: pointer;
+}
+.tool-icon:hover { background: var(--row-hover); color: var(--text); }
+.tool-icon.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+
 /* ---------- Groups ---------- */
 tbody tr.group-row td {
   padding: 7px 10px; cursor: pointer;

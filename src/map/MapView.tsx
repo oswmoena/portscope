@@ -1,5 +1,6 @@
 // Map view: running apps as boxes you arrange like a whiteboard, with the
-// connections between them, plus sticky notes with ToDos. Positions, connections and stopped apps live in
+// connections between them, plus sticky notes with ToDos, shapes with text,
+// and export to PNG / JPEG / PDF. Positions, connections and stopped apps live in
 // the backend (map.rs); this component draws them and sends the changes back.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -28,6 +29,19 @@ import "@xyflow/react/dist/style.css";
 import { displayName, type Group, type Kind, type PortEntry } from "../types";
 import { MapCtx, type MapCtxValue } from "./context";
 import { NoteNodeView, type NoteNode } from "./NoteNode";
+import {
+  DIR_NAMES,
+  SHAPE_KINDS,
+  SHAPE_NAMES,
+  ShapeNodeView,
+  type Dir,
+  type HAlign,
+  type ShapeData,
+  type ShapeKind,
+  type ShapeNode,
+  type VAlign,
+} from "./ShapeNode";
+import { exportName, renderMap, type ExportFormat } from "./export";
 import { COLORS, COLOR_NAMES, COLOR_VALUES, type Color } from "./palette";
 
 export interface MapProps {
@@ -54,6 +68,11 @@ interface SavedNote {
   height: number;
   text: string;
   color: string;
+  kind: "note" | ShapeKind;
+  valign: VAlign;
+  halign: HAlign;
+  dir: Dir;
+  size: "s" | "m" | "l";
 }
 interface SavedEdge {
   id: string;
@@ -82,9 +101,13 @@ type AppData = {
 };
 type AppNode = Node<AppData, "app">;
 type FrameNode = Node<{ name: string }, "frame">;
-type CanvasNode = AppNode | NoteNode;
+type CanvasNode = AppNode | NoteNode | ShapeNode;
 const isApp = (n: Node): n is AppNode => n.type === "app";
 const isNoteKey = (key: string) => key.startsWith("note:");
+
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = IS_MAC ? "⌘" : "Ctrl+";
+const REDO_KEYS = IS_MAC ? "⌘⇧Z" : "Ctrl+Y";
 
 const NODE_W = 230;
 const NODE_H = 96;
@@ -135,7 +158,7 @@ function FrameView({ data }: NodeProps<FrameNode>) {
   );
 }
 
-const nodeTypes = { app: AppNodeView, frame: FrameView, note: NoteNodeView };
+const nodeTypes = { app: AppNodeView, frame: FrameView, note: NoteNodeView, shape: ShapeNodeView };
 
 /** Running entries by key; processes from the same folder share one box. */
 function liveByKey(entries: PortEntry[]) {
@@ -185,7 +208,7 @@ export function MapView({ entries, groups, log }: MapProps) {
   const [state, setState] = useState<MapState | null>(null);
   const [nodes, setNodes] = useState<CanvasNode[]>([]);
   const [editing, setEditing] = useState<string | null>(null);
-  const { fitView, screenToFlowPosition } = useReactFlow();
+  const { fitView, screenToFlowPosition, getNodes } = useReactFlow();
   const fitted = useRef(false);
   const wrapper = useRef<HTMLDivElement>(null);
 
@@ -202,18 +225,79 @@ export function MapView({ entries, groups, log }: MapProps) {
   );
   const ctx = useMemo<MapCtxValue>(() => ({ call, editing, setEditing }), [call, editing]);
 
-  /** New yellow note centred on a canvas point, opened for typing. */
-  const addNote = useCallback(
-    (at: { x: number; y: number }) => {
-      const id = `note:${crypto.randomUUID()}`;
+  /** New note or shape centred on a canvas point, opened for typing. */
+  const addItem = useCallback(
+    (kind: "note" | ShapeKind, at: { x: number; y: number }) => {
+      const id = `${kind === "note" ? "note" : "shape"}:${crypto.randomUUID()}`;
       setEditing(id);
-      call("nota", invoke("add_note", { id, x: at.x - 110, y: at.y - 40, color: "yellow" }));
+      const color = kind === "note" ? "yellow" : kind === "text" ? "gray" : "blue";
+      call(kind === "note" ? "nota" : "figura", invoke("add_note", { id, x: at.x - 100, y: at.y - 40, color, kind }));
     },
     [call],
   );
-  const addNoteInView = () => {
-    const r = wrapper.current?.getBoundingClientRect();
-    if (r) addNote(screenToFlowPosition({ x: r.left + r.width / 2, y: r.top + r.height / 2 }));
+  const viewCenter = () => {
+    const r = wrapper.current!.getBoundingClientRect();
+    return screenToFlowPosition({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+  };
+  const shapeItems = (at: () => { x: number; y: number }) =>
+    SHAPE_KINDS.map((k) => ({ text: SHAPE_NAMES[k], action: () => addItem(k, at()) }));
+
+  const shapeMenu = async () => {
+    const menu = await Menu.new({ items: shapeItems(viewCenter) });
+    await menu.popup();
+  };
+
+  // Undo / redo: ⌘Z ⌘⇧Z on macOS, Ctrl+Z Ctrl+Y (or Ctrl+Shift+Z) elsewhere.
+  const undo = useCallback(() => {
+    setEditing(null);
+    call("mapa", invoke("undo_map"));
+  }, [call]);
+  const redo = useCallback(() => {
+    setEditing(null);
+    call("mapa", invoke("redo_map"));
+  }, [call]);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      // Only while the map is on screen, and never while typing: text
+      // fields keep their own undo.
+      if (!wrapper.current?.offsetParent) return;
+      const t = e.target as HTMLElement;
+      if (t.closest("input, textarea, [contenteditable=true]")) return;
+      const key = e.key.toLowerCase();
+      if (key === "z" && !e.shiftKey) {
+        e.preventDefault();
+        undo();
+      } else if ((key === "z" && e.shiftKey) || (key === "y" && e.ctrlKey)) {
+        e.preventDefault();
+        redo();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undo, redo]);
+
+  const doExport = async (format: ExportFormat) => {
+    const viewport = wrapper.current?.querySelector<HTMLElement>(".react-flow__viewport");
+    const all = getNodes();
+    if (!viewport || !all.length) return;
+    try {
+      const data = await renderMap(format, all, viewport);
+      const saved = await invoke<string | null>("export_file", { name: exportName(), ext: format, data });
+      if (saved) log("mapa", `exportado: ${saved}`, "up");
+    } catch (err) {
+      log("mapa", `no se pudo exportar: ${err}`, "err");
+    }
+  };
+  const exportMenu = async () => {
+    const menu = await Menu.new({
+      items: [
+        { text: "Imagen PNG", action: () => doExport("png") },
+        { text: "Imagen JPEG", action: () => doExport("jpg") },
+        { text: "Documento PDF", action: () => doExport("pdf") },
+      ],
+    });
+    await menu.popup();
   };
 
   const live = useMemo(() => liveByKey(entries), [entries]);
@@ -248,18 +332,31 @@ export function MapView({ entries, groups, log }: MapProps) {
         if (pos) placed.push(node);
         else fresh.push(node);
       }
-      // Notes keep the size and place they have while being dragged/resized.
+      // Notes and shapes keep the size and place they have while being
+      // dragged or resized. Shapes go first so they sit behind the apps.
+      const shapes: ShapeNode[] = [];
       for (const [id, note] of Object.entries(state.notes ?? {})) {
         const old = before.get(id);
-        placed.push({
-          id,
-          type: "note",
+        const geo = {
           position: old?.position ?? { x: note.x, y: note.y },
           width: old?.width ?? note.width,
           height: old?.height ?? note.height,
-          data: { text: note.text, color: note.color },
           selected: old?.selected,
-        });
+        };
+        if ((note.kind ?? "note") === "note") {
+          placed.push({ id, type: "note", ...geo, data: { text: note.text, color: note.color } });
+        } else {
+          const data: ShapeData = {
+            text: note.text,
+            color: note.color,
+            kind: note.kind as ShapeKind,
+            valign: note.valign,
+            halign: note.halign,
+            dir: note.dir,
+            size: note.size,
+          };
+          shapes.push({ id, type: "shape", ...geo, data });
+        }
       }
       // New apps go below everything else: each group in its own block of
       // rows (so group frames never overlap), apps without a group last.
@@ -277,7 +374,7 @@ export function MapView({ entries, groups, log }: MapProps) {
           y += Math.ceil(block.length / PER_ROW) * (NODE_H + GAP_Y) + FRAME_PAD * 2 + FRAME_LABEL;
         }
       }
-      return [...placed, ...fresh];
+      return [...shapes, ...placed, ...fresh];
     });
   }, [state, live, groups]);
 
@@ -289,7 +386,8 @@ export function MapView({ entries, groups, log }: MapProps) {
     const missing = nodes.filter((n) => state.nodes[n.id]?.x == null && state.nodes[n.id] && !sent.current.has(n.id));
     if (missing.length) {
       missing.forEach((n) => sent.current.add(n.id));
-      call("mapa", invoke("move_map_nodes", { moves: missing.map((n) => ({ key: n.id, ...n.position })) }));
+      // auto: placing new apps is not something to undo.
+      call("mapa", invoke("move_map_nodes", { moves: missing.map((n) => ({ key: n.id, ...n.position })), auto: true }));
     }
   }, [nodes, state, call]);
 
@@ -334,7 +432,7 @@ export function MapView({ entries, groups, log }: MapProps) {
 
   const onNodeDragStop = useCallback(
     (_: unknown, __: Node, dragged: Node[]) => {
-      const moves = dragged.filter((n) => n.type === "app" || n.type === "note").map((n) => ({ key: n.id, ...n.position }));
+      const moves = dragged.filter((n) => n.type !== "frame").map((n) => ({ key: n.id, ...n.position }));
       if (moves.length) call("mapa", invoke("move_map_nodes", { moves }));
     },
     [call],
@@ -380,6 +478,50 @@ export function MapView({ entries, groups, log }: MapProps) {
   const onNodeContextMenu = useCallback(
     async (ev: React.MouseEvent, node: Node) => {
       ev.preventDefault();
+      if (node.type === "shape") {
+        const d = node.data as ShapeData;
+        const update = (patch: Record<string, unknown>) => call("figura", invoke("update_note", { id: node.id, patch }));
+        const sizes = [["s", "Pequeño"], ["m", "Mediano"], ["l", "Grande"]] as const;
+        const menu = await Menu.new({
+          items: [
+            { text: "Editar texto", action: () => setEditing(node.id) },
+            colorMenu(d.color, (c) => c && update({ color: c }), false),
+            { text: "Tamaño del texto", items: sizes.map(([z, label]) => ({ text: label, checked: d.size === z, action: () => update({ size: z }) })) },
+            {
+              text: "Alinear texto",
+              items: [
+                ...(["top", "center", "bottom"] as const).map((v) => ({
+                  text: { top: "Arriba", center: "Al medio", bottom: "Abajo" }[v],
+                  checked: d.valign === v,
+                  action: () => update({ valign: v }),
+                })),
+                { item: "Separator" as const },
+                ...(["left", "center", "right"] as const).map((h) => ({
+                  text: { left: "Izquierda", center: "Centro", right: "Derecha" }[h],
+                  checked: d.halign === h,
+                  action: () => update({ halign: h }),
+                })),
+              ],
+            },
+            ...(d.kind === "arrow"
+              ? [
+                  {
+                    text: "Dirección",
+                    items: (Object.keys(DIR_NAMES) as Dir[]).map((dir) => ({
+                      text: DIR_NAMES[dir],
+                      checked: d.dir === dir,
+                      action: () => update({ dir }),
+                    })),
+                  },
+                ]
+              : []),
+            { item: "Separator" as const },
+            { text: "Eliminar figura", action: () => call("figura", invoke("delete_note", { id: node.id })) },
+          ],
+        });
+        await menu.popup();
+        return;
+      }
       if (node.type === "note") {
         const { color } = node.data as { color: string };
         const menu = await Menu.new({
@@ -429,16 +571,21 @@ export function MapView({ entries, groups, log }: MapProps) {
     async (ev: MouseEvent | React.MouseEvent) => {
       ev.preventDefault();
       const at = screenToFlowPosition({ x: ev.clientX, y: ev.clientY });
-      const menu = await Menu.new({ items: [{ text: "Nueva nota aquí", action: () => addNote(at) }] });
+      const menu = await Menu.new({
+        items: [
+          { text: "Nueva nota aquí", action: () => addItem("note", at) },
+          { text: "Nueva figura aquí", items: shapeItems(() => at) },
+        ],
+      });
       await menu.popup();
     },
-    [addNote, screenToFlowPosition],
+    [addItem, screenToFlowPosition], // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   // Double-click on empty canvas: new note there (instead of zooming in).
   const onDoubleClick = (ev: React.MouseEvent) => {
     if ((ev.target as HTMLElement).classList.contains("react-flow__pane")) {
-      addNote(screenToFlowPosition({ x: ev.clientX, y: ev.clientY }));
+      addItem("note", screenToFlowPosition({ x: ev.clientX, y: ev.clientY }));
     }
   };
 
@@ -458,8 +605,17 @@ export function MapView({ entries, groups, log }: MapProps) {
       onNodeContextMenu={onNodeContextMenu}
       onPaneContextMenu={onPaneContextMenu}
       zoomOnDoubleClick={false}
-      onEdgesDelete={(eds) => eds.forEach((e) => call("conexión", invoke("remove_map_edge", { id: e.id })))}
-      onBeforeDelete={async ({ edges: eds }) => ({ nodes: [], edges: eds })}
+      // Backspace or Delete removes selected notes, shapes and connections
+      // (one undoable step). App boxes stay: they come back on the next scan.
+      deleteKeyCode={["Backspace", "Delete"]}
+      onBeforeDelete={async ({ nodes: nds, edges: eds }) => ({
+        nodes: nds.filter((n) => n.type === "note" || n.type === "shape"),
+        edges: eds,
+      })}
+      onDelete={({ nodes: nds, edges: eds }) => {
+        if (!nds.length && !eds.length) return;
+        call("mapa", invoke("delete_map_items", { notes: nds.map((n) => n.id), edges: eds.map((e) => e.id) }));
+      }}
       colorMode="system"
       minZoom={0.2}
       maxZoom={2}
@@ -474,15 +630,28 @@ export function MapView({ entries, groups, log }: MapProps) {
         nodeColor={(n) =>
           n.type === "frame"
             ? "transparent"
-            : n.type === "note"
+            : n.type === "note" || n.type === "shape"
               ? (COLOR_VALUES[(n.data as { color: Color }).color] ?? "var(--border)")
               : "var(--border)"
         }
         nodeStrokeColor={(n) => (n.type === "frame" ? "var(--accent)" : "transparent")}
       />
-      <Panel position="top-left">
-        <button className="btn small map-tool" onClick={addNoteInView} title="Nueva nota (o doble clic en un espacio vacío)">
+      <Panel position="top-left" className="map-toolbar">
+        <button className="btn small map-tool" onClick={() => addItem("note", viewCenter())} title="Nueva nota (o doble clic en un espacio vacío)">
           + Nota
+        </button>
+        <button className="btn small map-tool" onClick={shapeMenu} title="Rectángulo, elipse, rombo o texto">
+          + Figura ▾
+        </button>
+        <button className="btn small map-tool" onClick={exportMenu} title="Guardar el mapa completo como imagen o PDF">
+          Exportar ▾
+        </button>
+        <span className="toolbar-sep" />
+        <button className="btn small map-tool icon" onClick={undo} title={`Deshacer (${MOD}Z)`} aria-label="Deshacer">
+          ↶
+        </button>
+        <button className="btn small map-tool icon" onClick={redo} title={`Rehacer (${REDO_KEYS})`} aria-label="Rehacer">
+          ↷
         </button>
       </Panel>
       {nodes.length === 0 ? (
